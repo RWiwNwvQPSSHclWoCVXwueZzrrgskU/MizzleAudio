@@ -1,4 +1,4 @@
-## Mizzle Audio 1.0
+## Mizzle Audio 1.1
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -7,8 +7,20 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 - **Playlists**, a **play queue**, shuffle and repeat. Plays **MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF**.
 - Star ratings, play counts, album art, lyrics, and **watched folders** that keep the library up to date.
-- A **mini player** that can stay on top and shows the songs coming up, with a shortcut from any app (**⌃⌥⌘I**).
+- A **mini player** with no title bar (drag it by the top strip; a close button appears when you point at it).
+  It can stay on top, shows the songs coming up, and has a shortcut from any app (**⌃⌥⌘I**).
 - Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.
+
+### Big libraries
+
+- Built for large collections: tested with **45,000+ songs and 3,000+ albums**.
+- Every song's title, artist and length is read, even in a very big library, so totals are complete.
+  It takes a while the first time; after that it's remembered.
+- The **bottom bar** shows progress as a percentage while music is being found or read, then a
+  **green light** that stays on once nothing is loading.
+- **List view** shows no album art, so it stays quick to scroll.
+- **Album wall** with smooth scrolling. **Get all covers** saves every album's cover on your Mac
+  (in `~/Library/Caches/Mizzle Album Covers`), so the whole wall shows its pictures straight away.
 
 ### Sound
 
@@ -26,6 +38,14 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.1
+
+- Progress and a green light in the bottom bar
+- Full reading of big libraries
+- Get all covers, and much smoother album wall scrolling with no flashing covers
+- No album art in list view
+- Mini player without a title bar
 
 ### Install
 
