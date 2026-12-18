@@ -297,18 +297,26 @@ final class MusicArtworkCache: ObservableObject {
     private let cache = NSCache<NSString, NSImage>()
     private var inFlight = Set<String>()
     private var withoutArt = Set<String>()
-    // Larger covers for the album view. Kept in memory only; nothing is written to disk.
+    // Larger covers for the album view. Recent ones are kept in memory; all are also saved on disk (see Saved covers).
     private let coverCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 400
+        c.countLimit = 4000      // enough for a 4,000-album wall; macOS still empties it if memory runs short
         return c
     }()
     private var coverInFlight = Set<String>()
     private var coverWithout = Set<String>()
+    // The saved covers' small JPEG files, kept in memory once read (about 25 KB each). When a decoded cover
+    // has been dropped from `coverCache`, it is made again from these at once, instead of being read from
+    // disk in the background, which made covers flash off and on while scrolling.
+    private var coverJPEG: [String: Data] = [:]
 
     func cover(for url: URL) -> NSImage? {
         let key = url.path
         if let image = coverCache.object(forKey: key as NSString) { return image }
+        if let data = coverJPEG[key], let image = NSImage(data: data) {
+            coverCache.setObject(image, forKey: key as NSString)
+            return image
+        }
         if coverWithout.contains(key) || coverInFlight.contains(key) { return nil }
         if let data = MusicPlayer.shared.edit(forPath: key)?.artwork, let big = MusicArtworkCache.thumbnail(data, side: 320) {
             coverCache.setObject(big, forKey: key as NSString)
@@ -316,8 +324,9 @@ final class MusicArtworkCache: ObservableObject {
         }
         coverInFlight.insert(key)
         Task.detached {
-            let big = await MusicArtworkCache.loadOrBuildCover(url)
-            await MainActor.run { MusicArtworkCache.shared.finishCover(key, big) }
+            let data = await MusicArtworkCache.coverData(url)
+            let big = data.flatMap { MusicArtworkCache.decoded(data: $0) }
+            await MainActor.run { MusicArtworkCache.shared.finishCover(key, big, data) }
         }
         return nil
     }
@@ -341,40 +350,130 @@ final class MusicArtworkCache: ObservableObject {
         return SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Uses the saved cover if there is one; otherwise reads it from the song, saves it, and remembers songs that have none.
-    private static func loadOrBuildCover(_ url: URL) async -> NSImage? {
+    /// The saved cover's JPEG if there is one; otherwise reads the cover from the song, saves it, and returns it.
+    /// Songs with no cover are remembered with an empty ".none" file, so they are not read again.
+    private static func coverData(_ url: URL) async -> Data? {
         let key = coverKey(for: url)
         let folder = coverFolder
         let saved = folder.appendingPathComponent(key + ".jpg")
         let none = folder.appendingPathComponent(key + ".none")
-        if let image = NSImage(contentsOf: saved) { return image }
+        if let data = try? Data(contentsOf: saved), !data.isEmpty { return data }
         if FileManager.default.fileExists(atPath: none.path) { return nil }
         let tags = await MusicPlayer.readTags(url: url, basic: false, artwork: true, lyrics: false)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let data = tags.artwork, let big = thumbnail(data, side: 320) {
-            if let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) {
-                try? jpeg.write(to: saved, options: .atomic)
-            }
-            return big
+        if let art = tags.artwork, let big = thumbnail(art, side: 320),
+           let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+           let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) {
+            try? jpeg.write(to: saved, options: .atomic)
+            return jpeg
         }
         try? Data().write(to: none)
         return nil
+    }
+
+    // MARK: Getting every cover
+
+    @Published private(set) var fetchingAll = false
+    private var fetchAllTask: Task<Void, Never>?
+
+    /// true: this song's cover is already saved. false: it is known to have none. nil: not looked at yet.
+    /// (Used to skip songs with no cover quickly.)
+    private static func savedCoverState(_ url: URL) -> Bool? {
+        let key = coverKey(for: url)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: coverFolder.appendingPathComponent(key + ".jpg").path) { return true }
+        if fm.fileExists(atPath: coverFolder.appendingPathComponent(key + ".none").path) { return false }
+        return nil
+    }
+
+    /// Reads and saves the cover of every album, a few albums at a time, into the usual covers folder
+    /// (Library/Caches/Mizzle Album Covers), so the whole album wall shows its pictures straight away.
+    /// Each album is given as its songs; the first of its first three songs that has a cover is used.
+    /// Albums whose cover is already saved are skipped. Progress shows in the bottom bar.
+    func fetchAllCovers(_ albums: [[URL]]) {
+        guard fetchAllTask == nil, !albums.isEmpty else { return }
+        let status = MusicLoadStatus.shared
+        status.coverPercent = 0
+        fetchingAll = true
+        fetchAllTask = Task.detached(priority: .utility) {
+            let total = albums.count
+            var done = 0
+            for start in stride(from: 0, to: total, by: 6) {
+                if Task.isCancelled { break }
+                let batch = Array(albums[start..<min(start + 6, total)])
+                let got = await withTaskGroup(of: (String, Data)?.self) { group -> [(String, Data)] in
+                    for urls in batch {
+                        group.addTask {
+                            for url in urls.prefix(3) {
+                                // A song known to have no cover is skipped; otherwise its saved cover is read,
+                                // or made now. Either way it is kept in memory for smooth scrolling.
+                                if MusicArtworkCache.savedCoverState(url) == false { continue }
+                                if let data = await MusicArtworkCache.coverData(url) { return (url.path, data) }
+                            }
+                            return nil
+                        }
+                    }
+                    var found: [(String, Data)] = []
+                    for await item in group { if let item { found.append(item) } }
+                    return found
+                }
+                done += batch.count
+                let p = min(99, done * 100 / total)
+                await MainActor.run {
+                    let art = MusicArtworkCache.shared
+                    for (key, data) in got { art.coverJPEG[key] = data }
+                    if status.coverPercent != p { status.coverPercent = p }
+                }
+            }
+            await MainActor.run {
+                let art = MusicArtworkCache.shared
+                status.coverPercent = nil
+                art.fetchAllTask = nil
+                art.fetchingAll = false
+                art.coverWithout.removeAll()      // look again: covers found now are on disk
+                art.version += 1
+            }
+        }
+    }
+
+    func stopFetchingCovers() {
+        fetchAllTask?.cancel()
+    }
+
+    /// Decodes a cover here, in the background, so scrolling doesn't have to decode it.
+    private static func decoded(data: Data) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private var redrawScheduled = false
+    /// Redraws the covers at most five times a second, however many arrive, instead of once per cover.
+    private func scheduleRedraw() {
+        guard !redrawScheduled else { return }
+        redrawScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.redrawScheduled = false
+            self?.version += 1
+        }
     }
 
     /// Deletes the saved covers. They are made again the next time the album wall is opened.
     func clearSavedCovers() {
         try? FileManager.default.removeItem(at: MusicArtworkCache.coverFolder)
         coverCache.removeAllObjects()
+        coverJPEG.removeAll()
         coverWithout.removeAll()
         version += 1
     }
 
-    private func finishCover(_ key: String, _ image: NSImage?) {
+    private func finishCover(_ key: String, _ image: NSImage?, _ data: Data? = nil) {
         coverInFlight.remove(key)
+        if let data { coverJPEG[key] = data }
         if let image {
             coverCache.setObject(image, forKey: key as NSString)
-            version += 1
+            scheduleRedraw()
         } else {
             coverWithout.insert(key)
         }
@@ -402,6 +501,7 @@ final class MusicArtworkCache: ObservableObject {
         cache.removeObject(forKey: url.path as NSString)
         withoutArt.remove(url.path)
         coverCache.removeObject(forKey: url.path as NSString)
+        coverJPEG[url.path] = nil
         coverWithout.remove(url.path)
         version += 1
     }
@@ -410,7 +510,7 @@ final class MusicArtworkCache: ObservableObject {
         inFlight.remove(key)
         if let image {
             cache.setObject(image, forKey: key as NSString)
-            version += 1
+            scheduleRedraw()
         } else {
             withoutArt.insert(key)
         }
@@ -442,6 +542,17 @@ private final class MusicDeck {
 
 /// A music player built on AVAudioEngine: MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF, with a ten-band equalizer,
 /// crossfade, playlists, a queue, lyrics and more. Playback carries on while the vault is locked and while the player window is closed.
+/// What the player is loading right now, shown in the middle of the bar at the bottom of the window.
+/// Kept apart from MusicPlayer so the bar can update without redrawing the song list.
+final class MusicLoadStatus: ObservableObject {
+    static let shared = MusicLoadStatus()
+    @Published fileprivate(set) var finding = false     // looking through folders for songs
+    @Published fileprivate(set) var found = 0           // songs found so far while looking
+    @Published fileprivate(set) var percent: Int?       // reading the songs' details; nil when nothing is loading
+    @Published fileprivate(set) var coverPercent: Int?  // getting every album's cover; nil when not doing that
+    var busy: Bool { finding || percent != nil || coverPercent != nil }
+}
+
 final class MusicPlayer: ObservableObject {
     static let shared = MusicPlayer()
 
@@ -490,7 +601,9 @@ final class MusicPlayer: ObservableObject {
 
     // MARK: Published state
 
-    @Published private(set) var tracks: [MusicTrack] = [] { didSet { scheduleSave() } }
+    @Published private(set) var tracks: [MusicTrack] = [] { didSet { tracksRevision &+= 1; scheduleSave() } }
+    /// Goes up by one every time `tracks` changes, so views can keep sorted and grouped copies until it does.
+    private(set) var tracksRevision = 0
     @Published private(set) var playlists: [PlaylistData] = []
     @Published private(set) var activePlaylistID: UUID?
     @Published private(set) var queue: [MusicTrack] = []
@@ -625,9 +738,13 @@ final class MusicPlayer: ObservableObject {
     fileprivate var metaPending: [UUID: URL] = [:]       // songs whose tags are wanted and not read yet
     fileprivate var metaOrder: [UUID] = []               // the same songs, newest request last (read first)
     fileprivate var metaRunning = 0
+    fileprivate var loadTotal = 0      // songs asked to be read since the bottom bar last showed the green light
+    fileprivate var loadDone = 0       // how many of those are finished (or no longer wanted)
+    fileprivate var scansRunning = 0   // folders being looked through for songs
     fileprivate var pendingTagResults: [(UUID, MusicTags)] = []   // tags read but not yet shown, applied in one batch
     fileprivate var tagFlushScheduled = false
     fileprivate var tagSaveWork: DispatchWorkItem?
+    fileprivate var lastTagSave = Date()
     fileprivate var edits: [String: TrackEdit] = [:]
     fileprivate var recentShuffle: [UUID] = []
     fileprivate var addedFallback: [String: Date] = [:]
@@ -1637,8 +1754,10 @@ extension MusicPlayer {
     }
 
     /// With a library bigger than this, song tags are read only for the part of the list on screen and a little
-    /// above and below it, instead of for every song at once.
-    static let lazyThreshold = 3000
+    /// above and below it, instead of for every song at once. It is set high so that every song's length,
+    /// title and artist are read even in a very big library (the bottom bar shows the progress). What has been
+    /// read is remembered, so this only takes a while the first time.
+    static let lazyThreshold = 250_000
     /// How many song files are read for tags at once.
     static let maxTagReads = min(8, max(4, ProcessInfo.processInfo.activeProcessorCount))
     var lazyMode: Bool { tracks.count > Self.lazyThreshold }
@@ -1650,13 +1769,17 @@ extension MusicPlayer {
         for t in list where !t.missing && !t.temporary && metaCache[t.url.path] == nil && metaPending[t.id] == nil {
             metaPending[t.id] = t.url
             metaOrder.append(t.id)
+            loadTotal += 1
         }
         // Requests the list has scrolled far away from are dropped; they are asked for again if they come back.
         if trim && metaOrder.count > 800 {
-            for id in metaOrder.prefix(metaOrder.count - 800) { metaPending[id] = nil }
-            metaOrder.removeFirst(metaOrder.count - 800)
+            let dropped = metaOrder.count - 800
+            for id in metaOrder.prefix(dropped) { metaPending[id] = nil }
+            metaOrder.removeFirst(dropped)
+            loadDone += dropped
         }
         pumpTags()
+        updateLoadStatus()
     }
 
     /// Called as rows appear: reads the tags of the songs around `id` (some above, more below) in `list`.
@@ -1684,15 +1807,71 @@ extension MusicPlayer {
                     let player = MusicPlayer.shared
                     player.metaPending[id] = nil
                     player.metaRunning -= 1
+                    player.loadDone += 1
                     player.applyMetadata(id: id, path: url.path, tags: tags)
                     player.pumpTags()
+                    player.updateLoadStatus()
                 }
+            }
+        }
+    }
+
+    /// Updates the percentage at the bottom of the window. It only changes when the whole number changes,
+    /// so reading thousands of songs doesn't redraw the bar thousands of times.
+    fileprivate func updateLoadStatus() {
+        let status = MusicLoadStatus.shared
+        if metaPending.isEmpty && metaRunning == 0 {
+            loadTotal = 0
+            loadDone = 0
+            if status.percent != nil { status.percent = nil }
+        } else {
+            let p = loadTotal > 0 ? min(99, loadDone * 100 / loadTotal) : 0
+            if status.percent != p { status.percent = p }
+        }
+    }
+
+    /// Looks through folders for songs away from the main thread, so the window keeps working and the
+    /// bottom bar can count the songs found. `done` runs on the main thread with every song found.
+    fileprivate func findSongs(in urls: [URL], done: @escaping ([URL]) -> Void) {
+        let status = MusicLoadStatus.shared
+        scansRunning += 1
+        status.finding = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var found: [URL] = []
+            for url in urls {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    let before = found.count
+                    found += MusicPlayer.audioFiles(in: url) { count in
+                        let total = before + count
+                        DispatchQueue.main.async { if status.finding && total > status.found { status.found = total } }
+                    }
+                } else if MusicPlayer.knownExtensions.contains(url.pathExtension.lowercased()) {
+                    found.append(url)
+                }
+            }
+            DispatchQueue.main.async {
+                let player = MusicPlayer.shared
+                player.scansRunning -= 1
+                if player.scansRunning == 0 {
+                    status.finding = false
+                    status.found = 0
+                }
+                done(found)
             }
         }
     }
 
     fileprivate func scheduleTagSave() {
         tagSaveWork?.cancel()
+        // While a big library is being read, save what has been read at least every 30 seconds,
+        // so quitting part way through doesn't lose it.
+        if Date().timeIntervalSince(lastTagSave) > 30 {
+            lastTagSave = Date()
+            writeTagCache()
+            return
+        }
         let work = DispatchWorkItem { [weak self] in self?.writeTagCache() }
         tagSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
@@ -1753,7 +1932,9 @@ extension MusicPlayer {
         pendingTagResults.append((id, tags))
         guard !tagFlushScheduled else { return }
         tagFlushScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.flushTagResults() }
+        // A big list is redrawn less often while songs are being read, so the window stays quick.
+        let wait = tracks.count > 5000 ? 2.0 : 0.25
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.flushTagResults() }
     }
 
     /// Shows all the tags read since the last flush with a single change to `tracks`,
@@ -1935,11 +2116,14 @@ extension MusicPlayer {
 
     // MARK: Adding files
 
-    static func audioFiles(in folder: URL) -> [URL] {
+    static func audioFiles(in folder: URL, progress: ((Int) -> Void)? = nil) -> [URL] {
         let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
         var found: [URL] = []
         while let item = walker?.nextObject() as? URL {
-            if knownExtensions.contains(item.pathExtension.lowercased()) { found.append(item) }
+            if knownExtensions.contains(item.pathExtension.lowercased()) {
+                found.append(item)
+                if found.count % 200 == 0 { progress?(found.count) }
+            }
         }
         return found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
@@ -1976,16 +2160,17 @@ extension MusicPlayer {
 
     func add(_ urls: [URL], autoplay: Bool = true) {
         guard !libraryHidden else { return }
-        var found: [URL] = []
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                found += Self.audioFiles(in: url)
-            } else if Self.knownExtensions.contains(url.pathExtension.lowercased()) {
-                found.append(url)
-            }
+        // Folders are looked through in the background, with a count in the bottom bar.
+        if urls.contains(where: { $0.hasDirectoryPath || (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }) {
+            findSongs(in: urls) { [weak self] found in self?.finishAdding(found, autoplay: autoplay) }
+            return
         }
+        let found = urls.filter { Self.knownExtensions.contains($0.pathExtension.lowercased()) }
+        finishAdding(found, autoplay: autoplay)
+    }
+
+    fileprivate func finishAdding(_ found: [URL], autoplay: Bool) {
+        guard !libraryHidden else { return }
         guard !found.isEmpty else {
             if autoplay { errorText = "No playable audio files were found." }
             return
@@ -2358,10 +2543,13 @@ extension MusicPlayer {
         panel.message = "New songs that appear in this folder are added to the playlist you are looking at"
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         guard !watched.contains(where: { $0.path == folder.path }) else { return }
-        let files = Self.audioFiles(in: folder)
-        watched.append(WatchedFolder(path: folder.path, playlistID: activePlaylistID, seen: files.map(\.path)))
-        add(files, autoplay: false)
-        startWatching()
+        let playlistID = activePlaylistID
+        findSongs(in: [folder]) { [weak self] files in
+            guard let self, !self.watched.contains(where: { $0.path == folder.path }) else { return }
+            self.watched.append(WatchedFolder(path: folder.path, playlistID: playlistID, seen: files.map(\.path)))
+            self.addPaths(files.map(\.path), toPlaylist: playlistID)
+            self.startWatching()
+        }
     }
 
     func stopWatching(_ path: String) {
@@ -2669,6 +2857,8 @@ final class MiniPlayerController: NSObject {
     static let shared = MiniPlayerController()
     private var panel: NSPanel?
 
+    func hide() { panel?.orderOut(nil) }
+
     func toggle() {
         if let panel, panel.isVisible { panel.orderOut(nil) } else { show() }
     }
@@ -2676,9 +2866,17 @@ final class MiniPlayerController: NSObject {
     func show() {
         if panel == nil {
             let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: MiniPlayerView.side, height: MiniPlayerView.side),
-                            styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                            styleMask: [.titled, .closable, .resizable, .utilityWindow, .fullSizeContentView],
                             backing: .buffered, defer: false)
             p.title = "Mizzle Mini"
+            // No title bar: the picture goes right to the top. The window's own buttons are hidden; the mini
+            // player shows its own close button when the pointer is over it. Drag the window by the top strip.
+            p.titleVisibility = .hidden
+            p.titlebarAppearsTransparent = true
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                p.standardWindowButton(kind)?.isHidden = true
+            }
+            p.isMovableByWindowBackground = true
             p.isReleasedWhenClosed = false
             p.hidesOnDeactivate = false
             p.animationBehavior = .none        // no fade or zoom when it closes, so it goes at once
@@ -4198,20 +4396,17 @@ struct MusicTrackRow: View {
     let track: MusicTrack
     let isCurrent: Bool
     let isPlaying: Bool
-    @ObservedObject var art: MusicArtworkCache
+    var art: MusicArtworkCache      // not used for drawing: the list shows no album art
     var onPlayNext: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 8) {
             ZStack {
-                if !track.missing, let image = art.image(for: track.url) {
-                    Image(nsImage: image).resizable().scaledToFill()
-                } else {
-                    Color.secondary.opacity(0.15)
-                    Image(systemName: track.missing ? "exclamationmark.triangle.fill" : "music.note")
-                        .font(.caption)
-                        .foregroundStyle(track.missing ? Color.orange : Color.secondary)
-                }
+                // No album art in the list: just a note (or a warning for a missing file).
+                Color.secondary.opacity(0.15)
+                Image(systemName: track.missing ? "exclamationmark.triangle.fill" : "music.note")
+                    .font(.caption)
+                    .foregroundStyle(track.missing ? Color.orange : Color.secondary)
                 if isCurrent {
                     Color.black.opacity(0.35)
                     Image(systemName: isPlaying ? "speaker.wave.2.fill" : "speaker.fill")
@@ -4369,9 +4564,25 @@ struct MusicTagEditor: View {
     }
 }
 
+/// Keeps the filtered, grouped and sorted copies of a big song list until the list actually changes,
+/// instead of working them out again every time the window redraws (which made scrolling slow).
+final class MusicViewMemo {
+    private var keys: [String: String] = [:]
+    private var values: [String: Any] = [:]
+    func get<T>(_ name: String, key: String, _ make: () -> T) -> T {
+        if keys[name] == key, let value = values[name] as? T { return value }
+        let value = make()
+        keys[name] = key
+        values[name] = value
+        return value
+    }
+}
+
 struct MusicPlaylistView: View {
     @ObservedObject var player: MusicPlayer
-    @ObservedObject private var art = MusicArtworkCache.shared
+    // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
+    private let art = MusicArtworkCache.shared
+    @State private var memo = MusicViewMemo()
     @State private var selection = Set<UUID>()
     @State private var showClearAll = false
     @State private var filter = ""
@@ -4410,16 +4621,28 @@ struct MusicPlaylistView: View {
     }
 
     private var artistNames: [String] {
+        memo.get("artists", key: "\(player.tracksRevision)") { computeArtistNames }
+    }
+
+    private var computeArtistNames: [String] {
         Array(Set(player.tracks.map { $0.artist }.filter { !$0.isEmpty }))
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     private var albumNames: [String] {
+        memo.get("albumNames", key: "\(player.tracksRevision)") { computeAlbumNames }
+    }
+
+    private var computeAlbumNames: [String] {
         Array(Set(player.tracks.map { $0.album }.filter { !$0.isEmpty }))
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     private var shown: [MusicTrack] {
+        memo.get("shown", key: "\(player.tracksRevision)|\(filter)|\(browse)") { computeShown }
+    }
+
+    private var computeShown: [MusicTrack] {
         let q = filter.trimmingCharacters(in: .whitespaces)
         if q.isEmpty { return browsed }
         return browsed.filter {
@@ -4429,6 +4652,10 @@ struct MusicPlaylistView: View {
     }
 
     private var groups: [(key: String, tracks: [MusicTrack])] {
+        memo.get("groups", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(groupBy)") { computeGroups }
+    }
+
+    private var computeGroups: [(key: String, tracks: [MusicTrack])] {
         let dict = Dictionary(grouping: shown) { (t: MusicTrack) -> String in
             if groupBy == 1 { return t.album.isEmpty ? "Unknown album" : t.album }
             return t.artist.isEmpty ? "Unknown artist" : t.artist
@@ -4734,6 +4961,10 @@ struct MusicPlaylistView: View {
     }
 
     private var albums: [AlbumGroup] {
+        memo.get("albums", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(albumSort)|\(player.lazyMode)") { computeAlbums }
+    }
+
+    private var computeAlbums: [AlbumGroup] {
         let lazy = player.lazyMode
         let dict = Dictionary(grouping: shown) { (t: MusicTrack) -> String in
             // In a big library most songs have not been read yet; until they are, they sit under their folder's name.
@@ -4773,9 +5004,7 @@ struct MusicPlaylistView: View {
                     .frame(width: 140)
                     .help("Cover size")
                 Image(systemName: "square.grid.2x2").foregroundStyle(.secondary)
-                Button("Clear saved covers") { art.clearSavedCovers() }
-                    .controlSize(.small)
-                    .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed.")
+                MusicCoverButtons(albums: { albums.map { $0.tracks.map(\.url) } }, empty: albums.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
@@ -4796,7 +5025,18 @@ struct MusicPlaylistView: View {
     }
 
     private func albumCover(_ album: AlbumGroup) -> some View {
-        let image = album.tracks.prefix(3).lazy.compactMap { art.cover(for: $0.url) }.first
+        MusicAlbumCover(urls: album.tracks.prefix(3).map(\.url))
+    }
+}
+
+/// One album's cover in the album wall. It watches the cover store itself, so a cover arriving redraws
+/// only the covers on screen, not the whole window.
+struct MusicAlbumCover: View {
+    let urls: [URL]
+    @ObservedObject private var art = MusicArtworkCache.shared
+
+    var body: some View {
+        let image = urls.lazy.compactMap { art.cover(for: $0) }.first
         return Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
@@ -4811,9 +5051,36 @@ struct MusicPlaylistView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
-            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+            // A thin edge instead of a drop shadow: shadows on hundreds of covers made scrolling slow.
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
     }
+}
 
+/// "Get all covers" / "Stop getting covers" and "Clear saved covers" above the album wall.
+struct MusicCoverButtons: View {
+    let albums: () -> [[URL]]
+    let empty: Bool
+    @ObservedObject private var art = MusicArtworkCache.shared
+
+    var body: some View {
+        if art.fetchingAll {
+            Button("Stop getting covers") { art.stopFetchingCovers() }
+                .controlSize(.small)
+                .help("Stops after the albums it is reading now. Covers already got are kept.")
+        } else {
+            Button("Get all covers") { art.fetchAllCovers(albums()) }
+                .controlSize(.small)
+                .disabled(empty)
+                .help("Reads the cover of every album in this list and saves it on this Mac, so the whole wall shows its pictures straight away. Progress shows at the bottom.")
+        }
+        Button("Clear saved covers") { art.clearSavedCovers() }
+            .controlSize(.small)
+            .disabled(art.fetchingAll)
+            .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed.")
+    }
+}
+
+extension MusicPlaylistView {
     private func albumTile(_ album: AlbumGroup, in all: [AlbumGroup]) -> some View {
         let playing = !album.id.isEmpty && player.nowPlaying?.album == album.id
         let ids = Set(album.tracks.map(\.id))
@@ -4908,12 +5175,14 @@ struct MusicPlaylistView: View {
 
     private var footer: some View {
         let total = player.tracks.reduce(0) { $0 + $1.duration }
-        return HStack {
+        return HStack(spacing: 12) {
             Text("\(player.tracks.count) track\(player.tracks.count == 1 ? "" : "s") \u{00B7} \(musicTime(total)) \u{00B7} \(musicLongTime(total))"
                  + (selection.isEmpty ? "" : " \u{00B7} \(selection.count) selected"))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            // Middle of the bar: progress while music is being added, then a green light.
+            MusicLoadIndicator()
             VStack(alignment: .trailing, spacing: 6) {
                 Button("Clear all") { showClearAll = true }
                     .disabled(player.tracks.isEmpty)
@@ -4926,6 +5195,7 @@ struct MusicPlaylistView: View {
                 .disabled(selection.isEmpty)
                 .controlSize(.small)
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(8)
         .alert("Clear the whole list?", isPresented: $showClearAll) {
@@ -4937,6 +5207,44 @@ struct MusicPlaylistView: View {
         } message: {
             Text("All \(player.tracks.count) songs are taken out of this list and the music stops. Your music files are not deleted.")
         }
+    }
+}
+
+/// The middle of the bottom bar. While songs are being found or read it shows how far along it is as a
+/// percentage; once nothing is loading, a small green light comes on and stays on.
+struct MusicLoadIndicator: View {
+    @ObservedObject private var status = MusicLoadStatus.shared
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let c = status.coverPercent, !status.finding && status.percent == nil {
+                ProgressView(value: Double(c), total: 100)
+                    .progressViewStyle(.linear)
+                    .frame(width: 110)
+                Text("Getting album covers \(c)%")
+                    .monospacedDigit()
+            } else if status.finding {
+                ProgressView().progressViewStyle(.circular).controlSize(.small)
+                Text(status.found > 0 ? "Finding songs\u{2026} \(status.found) found" : "Finding songs\u{2026}")
+                    .monospacedDigit()
+            } else if let p = status.percent {
+                ProgressView(value: Double(p), total: 100)
+                    .progressViewStyle(.linear)
+                    .frame(width: 110)
+                Text("Loading music \(p)%")
+                    .monospacedDigit()
+            } else {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: .green.opacity(0.7), radius: 3)
+                    .help("Nothing is loading")
+                    .accessibilityLabel("Nothing is loading")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .fixedSize()
     }
 }
 
@@ -5415,6 +5723,7 @@ struct MiniPlayerView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("miniOnTop") private var onTop = true
     @AppStorage("miniShowPlaylist") private var showPlaylist = true
+    @State private var hovering = false      // the pointer is over the picture: show the close button
     static let side: CGFloat = 300
 
     private struct UpcomingRow: Identifiable {
@@ -5550,10 +5859,30 @@ struct MiniPlayerView: View {
         .foregroundStyle(.white)
         .shadow(radius: 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
+        .padding(.leading, hovering ? 36 : 12)     // moves over to make room for the close button
+        .padding(.trailing, 12)
         .padding(.top, 10)
         .padding(.bottom, 26)
         .background(LinearGradient(colors: [Color.black.opacity(0.65), Color.clear], startPoint: .top, endPoint: .bottom))
+        .background(MiniWindowDragArea())          // drag here to move the window, now there is no title bar
+    }
+
+    /// The close button that appears at the top left while the pointer is over the mini player.
+    private var closeButton: some View {
+        Button { MiniPlayerController.shared.hide() } label: {
+            ZStack {
+                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34))
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(Color.black.opacity(0.6))
+            }
+            .frame(width: 16, height: 16)
+            .shadow(color: .black.opacity(0.4), radius: 2)
+        }
+        .buttonStyle(.plain)
+        .help("Close the mini player")
+        .padding(.leading, 11)
+        .padding(.top, 11)
     }
 
     private var controls: some View {
@@ -5593,16 +5922,20 @@ struct MiniPlayerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
+            ZStack(alignment: .topLeading) {
                 artwork
                 VStack(spacing: 0) {
                     titleBlock
                     Spacer(minLength: 0)
                     controls
                 }
+                if hovering {
+                    closeButton.transition(.opacity)
+                }
             }
             .frame(width: Self.side, height: Self.side)
             .clipped()
+            .onHover { inside in withAnimation(.easeInOut(duration: 0.15)) { hovering = inside } }
             if showPlaylist {
                 playlistPanel
             }
@@ -5614,6 +5947,16 @@ struct MiniPlayerView: View {
     }
 }
 
+
+/// A see-through strip that moves the mini player's window when dragged, since it has no title bar.
+struct MiniWindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
 
 /// A pinned clipboard item as kept inside the encrypted vault, so pins survive locking and quitting.
 struct PinnedClip: Codable, Equatable {
