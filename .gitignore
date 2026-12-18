@@ -1,0 +1,4 @@
+*.app
+*.zip
+.build_tmp/
+.DS_Store
