@@ -30,8 +30,13 @@ so nothing has to be set up again. Your music files are not moved.
 ### Install
 
 Download `Mizzle Audio.zip`, unzip, and move `Mizzle Audio.app` to your Applications folder.
-The app is ad-hoc signed; on first launch, right-click it and choose **Open** to get past Gatekeeper.
 Needs macOS 13 or later.
+
+### Opening it the first time
+
+The app is ad-hoc signed but not notarized by Apple (that needs a paid developer account), so macOS
+warns you the first time you open it. Right-click the app and choose **Open**. If macOS still won't
+open it, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 
 ## Building
 
@@ -44,3 +49,8 @@ Requires macOS and the Xcode Command Line Tools (`xcode-select --install`).
 The script compiles `Music.swift` and `main.swift` for both Apple Silicon and Intel, assembles
 `Mizzle Audio.app`, signs it ad-hoc (no Apple Developer account needed), zips it for sharing and
 opens it (add `--no-open` to skip that). Put `Mizzle.icns` or `AppIcon.icns` next to the script for the icon.
+
+## Licence
+
+Released under the GNU General Public License v3.0. See [LICENSE](LICENSE). This software comes with
+no warranty.
