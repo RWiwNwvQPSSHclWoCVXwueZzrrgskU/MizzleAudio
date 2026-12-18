@@ -5641,7 +5641,7 @@ struct MusicOptionsView: View {
                         .help("Look for speakers and headphones again")
                 }
                 .onAppear { player.refreshOutputs() }
-                Text("Choose where Mizzle Music plays, for example your headphones or AirPlay speakers. The video player and other apps keep using the Mac's own output.")
+                Text("Choose where Mizzle Audio plays, for example your headphones or AirPlay speakers. The video player and other apps keep using the Mac's own output.")
                     .font(.footnote).foregroundStyle(.secondary)
                 HStack {
                     Text("Crossfade")
@@ -5700,7 +5700,7 @@ struct MusicOptionsView: View {
             }
             Section("Watched folders") {
                 if player.watched.isEmpty {
-                    Text("New songs that appear in a watched folder are added to the playlist automatically (checked every 30 seconds).")
+                    Text("New songs that appear in a watched folder are added to the playlist automatically (checked every 2 minutes).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(player.watched, id: \.path) { w in
@@ -5713,6 +5713,14 @@ struct MusicOptionsView: View {
                 }
                 Button("Watch a folder\u{2026}") { player.addWatchedFolder() }
                     .disabled(player.libraryHidden)
+            }
+            Section("About") {
+                // The version comes from the app itself (set in build.sh), so it is always right.
+                LabeledContent("Mizzle Audio", value: "Version " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"))
+                HStack {
+                    Button("About Mizzle Audio\u{2026}") { MusicAboutWindow.shared.show(tab: 0) }
+                    Button("Keyboard shortcuts\u{2026}") { MusicAboutWindow.shared.show(tab: 1) }
+                }
             }
         }
         .formStyle(.grouped)
@@ -5947,6 +5955,171 @@ struct MiniPlayerView: View {
     }
 }
 
+
+/// The About and Help window: what Mizzle Audio does (from the README), and every shortcut.
+/// Opened from Mizzle Audio > About, Help > Mizzle Audio Help (⌘?), or the Options tab.
+final class MusicAboutWindow {
+    static let shared = MusicAboutWindow()
+    private var window: NSWindow?
+
+    func show(tab: Int) {
+        UserDefaults.standard.set(tab, forKey: "musicAboutTab")
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                             backing: .buffered, defer: false)
+            w.title = "About Mizzle Audio"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: MusicAboutView())
+            w.center()
+            w.setFrameAutosaveName("MizzleAudioAbout")
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct MusicAboutView: View {
+    @AppStorage("musicAboutTab") private var tab = 0
+    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Page", selection: $tab) {
+                Text("About").tag(0)
+                Text("Shortcuts").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 260)
+            .padding(.top, 12)
+            Divider().padding(.top, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if tab == 0 { about } else { shortcuts }
+                }
+                .padding(22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(minWidth: 480, minHeight: 480)
+    }
+
+    // MARK: About
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Mizzle Audio").font(.title.weight(.semibold))
+                    Text("Version \(version)").foregroundStyle(.secondary)
+                    Text("A music player for your own files on your Mac. No streaming, no accounts.")
+                        .font(.callout)
+                }
+            }
+            section("Playing", [
+                "Playlists, a play queue, shuffle and repeat. Plays MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF.",
+                "Star ratings, play counts, album art, lyrics, and watched folders that keep the library up to date.",
+                "A mini player with no title bar: drag it by the top strip, and a close button appears when you point at it. It can stay on top and shows the songs coming up.",
+                "Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.",
+            ])
+            section("Big libraries", [
+                "Built for large collections, tested with 45,000+ songs and 3,000+ albums.",
+                "Every song's title, artist and length is read, so totals are complete. It takes a while the first time; after that it's remembered.",
+                "The bottom bar shows progress as a percentage while music is found or read, then a green light once nothing is loading.",
+                "List view shows no album art, so it stays quick. The album wall scrolls smoothly; Get all covers saves every album's cover on this Mac.",
+            ])
+            section("Sound", [
+                "A 24-band graphic equalizer with presets, bass and treble, and an auto-preamp that stops clipping.",
+                "A compressor, a limiter, loudness compensation and levelling, with an A/B compare switch.",
+                "A live visualiser with spectrum bars and waveform.",
+            ])
+            section("Menu bar", [
+                "Click the note icon to show or hide the player; right-click it for play, pause, next, previous, mute, the mini player and Quit.",
+                "Music keeps playing after the window is closed.",
+            ])
+            section("Your files", [
+                "Your music files are never moved or changed. Playlists and song details are kept in Library/Application Support/Mizzle Music; album covers in Library/Caches/Mizzle Album Covers.",
+            ])
+            VStack(alignment: .leading, spacing: 6) {
+                Link("Mizzle Audio on GitHub", destination: URL(string: "https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio")!)
+                Text("Released under the GNU General Public License v3.0. This software comes with no warranty.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func section(_ title: String, _ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            ForEach(lines, id: \.self) { line in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("\u{2022}").foregroundStyle(.secondary)
+                    Text(line).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: Shortcuts
+
+    private var shortcuts: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            keys("From any app", [
+                ("\(QuickMiniHotKey.label)", "Show or hide the mini player"),
+                ("Play/Pause key", "Play or pause"),
+                ("Next and back keys", "Next or previous song"),
+            ])
+            keys("While the player window is in front", [
+                ("Space", "Play or pause (on the Player page)"),
+                ("\u{2325}\u{2318}P", "Play or pause"),
+                ("\u{2325}\u{2318}\u{2192}", "Next song"),
+                ("\u{2325}\u{2318}\u{2190}", "Previous song"),
+                ("\u{2325}\u{2318}\u{2191}", "Volume up"),
+                ("\u{2325}\u{2318}\u{2193}", "Volume down"),
+                ("\u{2325}\u{2318}K", "Mute or unmute"),
+                ("\u{2325}\u{2318}G", "Go to a song"),
+            ])
+            keys("In Mizzle Audio", [
+                ("\u{2325}\u{2318}U", "Show or hide the player"),
+                ("\u{2303}\u{2325}\u{2318}I", "Show or hide the mini player"),
+                ("\u{2318}?", "This help"),
+                ("\u{2318}M", "Minimise the window"),
+                ("\u{2318}H", "Hide Mizzle Audio"),
+                ("\u{2325}\u{2318}H", "Hide other apps"),
+                ("\u{2318}Q", "Quit"),
+            ])
+            keys("With the mouse", [
+                ("Double-click", "Play a song, or a whole album in the album wall"),
+                ("Click an album", "Open it to see its songs"),
+                ("Right-click", "More choices for songs and albums"),
+                ("Drag in", "Drop music files or folders onto the list to add them"),
+                ("Menu bar icon", "Click to show or hide; right-click for controls"),
+                ("Mini player", "Drag the top strip to move it"),
+            ])
+            Text("The mini player shortcut works from any app unless it is turned off, or another app already uses it.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func keys(_ title: String, _ rows: [(String, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(row.0)
+                        .font(.system(.callout, design: .rounded).weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.15)))
+                        .frame(width: 150, alignment: .leading)
+                    Text(row.1).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
 
 /// A see-through strip that moves the mini player's window when dragged, since it has no title bar.
 struct MiniWindowDragArea: NSViewRepresentable {

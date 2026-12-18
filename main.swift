@@ -124,6 +124,8 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func previousTrack() { MusicPlayer.shared.previous() }
     @objc private func toggleMute() { MusicPlayer.shared.muted.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func showAbout() { MusicAboutWindow.shared.show(tab: 0) }
+    @objc private func showHelp() { MusicAboutWindow.shared.show(tab: 1) }
 
     // MARK: Main menu
 
@@ -133,8 +135,7 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
         // App menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Mizzle Audio",
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Mizzle Audio", action: #selector(showAbout), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Mizzle Audio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others",
@@ -182,6 +183,14 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
         windowItem.submenu = window
         main.addItem(windowItem)
         NSApp.windowsMenu = window
+
+        // Help menu: opens the About window on its Shortcuts page
+        let helpItem = NSMenuItem()
+        let help = NSMenu(title: "Help")
+        help.addItem(withTitle: "Mizzle Audio Help and Shortcuts", action: #selector(showHelp), keyEquivalent: "?").target = self
+        helpItem.submenu = help
+        main.addItem(helpItem)
+        NSApp.helpMenu = help
 
         NSApp.mainMenu = main
     }
