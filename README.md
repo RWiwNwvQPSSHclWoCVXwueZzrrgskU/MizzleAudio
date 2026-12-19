@@ -1,4 +1,4 @@
-## Mizzle Audio 1.1
+## Mizzle Audio 1.1.1
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -33,6 +33,7 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 - **Click** the note icon to show or hide the player.
 - **Right-click** it for play/pause, next, previous, mute, the mini player and Quit.
 - The player keeps playing after its window is closed.
+- The right-click menu shows how long the app has been running (**Uptime**).
 
 ### Coming from Mizzle
 

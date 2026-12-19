@@ -111,6 +111,8 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
             add(music.muted ? "Unmute" : "Mute", #selector(toggleMute))
         }
         menu.addItem(.separator())
+        // How long the app has been running (like Mizzle). A button rather than plain text so it shows bright; it does nothing.
+        add(uptimeText, #selector(doNothing))
         add("Quit Mizzle Audio", #selector(quit))
         statusItem?.menu = menu
         statusItem?.button?.performClick(nil)
@@ -124,6 +126,17 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func previousTrack() { MusicPlayer.shared.previous() }
     @objc private func toggleMute() { MusicPlayer.shared.muted.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func doNothing() {}
+
+    private let started = Date()
+    /// "Uptime 3h 12 min", "Uptime 2d 4h 5 min", "Uptime 7 min". Worked out each time the menu opens.
+    private var uptimeText: String {
+        let minutes = max(0, Int(Date().timeIntervalSince(started) / 60))
+        let days = minutes / 1440, hours = (minutes % 1440) / 60, mins = minutes % 60
+        if days > 0 { return "Uptime \(days)d \(hours)h \(mins) min" }
+        if hours > 0 { return "Uptime \(hours)h \(mins) min" }
+        return "Uptime \(mins) min"
+    }
     @objc private func showAbout() { MusicAboutWindow.shared.show(tab: 0) }
     @objc private func showHelp() { MusicAboutWindow.shared.show(tab: 1) }
 
