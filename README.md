@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.1
+## Mizzle Audio 1.2.2
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,13 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.2
+
+Speed:
+
+- Sorting a big library by title, artist, album, file name or format is quicker
+- The picture in the player moves a little less often while playing, which uses less power
 
 ### What's new in 1.2.1
 

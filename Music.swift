@@ -2959,11 +2959,14 @@ extension MusicPlayer {
             }
         }
         let numeric = key == .duration || key == .rating || key == .plays
-        tracks = tracks.sorted { a, b in
-            let before = numeric ? number(a) < number(b)
-                : text(a).localizedStandardCompare(text(b)) == .orderedAscending
-            return ascending ? before : !before
+        // The sort text or number of each song is worked out once, not again at every comparison.
+        let keyed = tracks.map { (track: $0, text: numeric ? "" : text($0), number: numeric ? number($0) : 0) }
+        let ordered = keyed.sorted { a, b in
+            if numeric { return ascending ? a.number < b.number : b.number < a.number }
+            let result = a.text.localizedStandardCompare(b.text)
+            return ascending ? result == .orderedAscending : result == .orderedDescending
         }
+        tracks = ordered.map { $0.track }
         invalidatePreload()
     }
 
@@ -4959,7 +4962,7 @@ struct MusicNowPlayingView: View {
     private var artwork: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [accent.opacity(0.35), Color.black.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !player.isPlaying)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !player.isPlaying)) { context in
                 let phase = context.date.timeIntervalSinceReferenceDate
                 Group {
                     if let image = player.nowArtwork, !player.privacyMasked {
