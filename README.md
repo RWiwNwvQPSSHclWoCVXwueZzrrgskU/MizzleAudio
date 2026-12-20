@@ -1,4 +1,4 @@
-## Mizzle Audio 1.1.1
+## Mizzle Audio 1.2.0
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -7,9 +7,26 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 - **Playlists**, a **play queue**, shuffle and repeat. Plays **MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF**.
 - Star ratings, play counts, album art, lyrics, and **watched folders** that keep the library up to date.
+- **Track numbers** in the list and mini player, and sorting by track number.
+- A **Genre** button that lists the genres you use and shows just the albums of the one you pick.
 - A **mini player** with no title bar (drag it by the top strip; a close button appears when you point at it).
   It can stay on top, shows the songs coming up, and has a shortcut from any app (**⌃⌥⌘I**).
 - Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.
+
+### Tags
+
+- **Edit tags** shows and changes 17 fields, the cover and any other tags in a file, and shows the **tag version**.
+- Works on one song, a selection or a **whole album at once**; only the fields you change are saved.
+- **From file name**: describe how your files are named, such as `{track} - {title} - {artist} - {album}`, and the
+  tags are filled in, with a preview first. Folder names can be used too.
+- **Fix text** in bulk: find and replace, capitals and extra spaces.
+- **Undo last tag save** puts the old tags back (the last save, up to 500 songs, until you quit).
+- Songs changed by another tag editor are noticed and read again.
+
+> **Edit tags changes your music files.** Since 1.2, it saves into **MP3 and M4A** files; before, changes were kept only
+> inside Mizzle Audio. The sound itself is not changed, and each file is checked before it is replaced. MP3s are saved
+> with a single ID3v2.3 tag; any ID3v1, APEv2 or Lyrics3 tags are merged into it and removed. Keep a backup of music you
+> care about. For FLAC, WAV and AIFF, changes are still kept only inside Mizzle Audio.
 
 ### Big libraries
 
@@ -26,6 +43,11 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 - A **24-band graphic equalizer** with presets, plus **bass** and **treble** controls and an auto-preamp that stops clipping.
 - A **compressor**, a **limiter**, **loudness compensation** and loudness levelling, with an **A/B compare** switch.
+- A **bass booster** with three strengths, and five new presets: Headphones, Small speakers, Late night, Podcast and Punk.
+- **Headphones** mode lets a little of each side reach the other ear, as speakers do. Good for old recordings with
+  instruments hard to one side.
+- **Midnight** mode evens out loud and quiet parts and holds back the deep bass, for listening late.
+- **Separate settings for each output**, swapped when you change speakers or headphones.
 - A live **visualiser** (spectrum bars and waveform).
 
 ### Menu bar
@@ -39,6 +61,17 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2
+
+- A full tag editor that saves into MP3 and M4A files, with batch editing, tags from file names and undo
+- Bass booster, Headphones mode, Midnight mode, new presets and separate settings for each output
+- Track numbers, sort by track number, and the Genre button
+- Help has a new Sound page
+- Fixed: old song details kept coming back after a file's tags were changed, even after Clear all
+- Fixed: builds again with the Command Line Tools on macOS 27
+
+The first launch after updating reads every song once more, to pick up track numbers and genres.
 
 ### What's new in 1.1
 

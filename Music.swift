@@ -15,10 +15,15 @@ import PhotosUI
 import Speech
 import Vision
 import AVFoundation
+import AudioToolbox
 import CoreAudio
 import MediaPlayer
 import UserNotifications
 import IOKit.pwr_mgt
+
+/// SwiftUI's @State under another name. From the macOS 27 SDK on, "@State" is a macro whose plug-in comes only with
+/// Xcode, not with the command line tools. The property wrapper itself is still there, and this name reaches it directly.
+typealias ViewState<Value> = SwiftUI.State<Value>
 
 // MARK: - Music player
 
@@ -29,6 +34,8 @@ struct MusicTrack: Identifiable, Equatable {
     var title: String
     var artist = ""
     var album = ""
+    var genre = ""
+    var number = 0               // the track number from the song's tags; 0 when it has none
     var duration: Double = 0
     var missing = false
     var rating = 0
@@ -47,6 +54,9 @@ struct CachedTag: Codable {
     var b: String?
     var d: Double = 0
     var g: Double?
+    var n: Int?                  // track number
+    var e: String?               // genre
+    var s: String?               // the file's size and date when it was read, to notice when the file changes
 }
 
 /// What is read from a song's tags.
@@ -54,13 +64,16 @@ struct MusicTags {
     var title: String?
     var artist: String?
     var album: String?
+    var number: Int?
+    var genre: String?
     var duration: Double = 0
     var artwork: Data?
     var lyrics: String?
     var replayGain: Double?      // dB, from a REPLAYGAIN_TRACK_GAIN tag when the song has one
+    var stamp: String?           // the file's size and date when this was read (see MusicPlayer.fileStamp)
 }
 
-/// Title, artist, album and cover that you changed inside Mizzle. The song file itself is never modified.
+/// Title, artist, album and cover that were changed inside Mizzle only, for files whose own tags it can't write.
 struct TrackEdit: Codable, Equatable {
     var title: String?
     var artist: String?
@@ -207,6 +220,11 @@ enum EQPreset: String, CaseIterable, Identifiable {
     case classical = "Classical"
     case dance = "Dance"
     case loudness = "Loudness"
+    case headphones = "Headphones"
+    case smallSpeakers = "Small speakers"
+    case lateNight = "Late night"
+    case podcast = "Podcast"
+    case punk = "Punk"
 
     var id: String { rawValue }
 
@@ -226,6 +244,11 @@ enum EQPreset: String, CaseIterable, Identifiable {
         case .classical: return [4, 3, 2, 1, -1, -1, 0, 2, 3, 4]
         case .dance:     return [6, 5, 2, 0, 0, -3, -4, -4, 0, 0]
         case .loudness:  return [6, 4, 0, 0, -2, 0, -1, -5, 5, 1]
+        case .headphones:    return [4, 3, 1, 0, -1, 0, 1, 0, 1, 2]
+        case .smallSpeakers: return [-6, -3, 3, 3, 1, 0, 1, 2, 3, 2]
+        case .lateNight:     return [-4, -3, -1, 1, 2, 3, 3, 1, -1, -2]
+        case .podcast:       return [-8, -5, -2, 0, 1, 3, 4, 3, 0, -2]
+        case .punk:          return [3, 4, 3, 0, -1, 1, 3, 4, 3, 1]
         }
     }
 }
@@ -234,6 +257,7 @@ enum MusicSortKey: String, CaseIterable, Identifiable {
     case title = "Title"
     case artist = "Artist"
     case album = "Album"
+    case trackNumber = "Track number"
     case duration = "Length"
     case rating = "Rating"
     case plays = "Play count"
@@ -465,6 +489,8 @@ final class MusicArtworkCache: ObservableObject {
         coverCache.removeAllObjects()
         coverJPEG.removeAll()
         coverWithout.removeAll()
+        cache.removeAllObjects()
+        withoutArt.removeAll()
         version += 1
     }
 
@@ -506,6 +532,19 @@ final class MusicArtworkCache: ObservableObject {
         version += 1
     }
 
+    /// The same for many songs at once, with a single redraw.
+    func forget(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        for path in paths {
+            cache.removeObject(forKey: path as NSString)
+            withoutArt.remove(path)
+            coverCache.removeObject(forKey: path as NSString)
+            coverJPEG[path] = nil
+            coverWithout.remove(path)
+        }
+        version += 1
+    }
+
     private func finish(_ key: String, _ image: NSImage?) {
         inFlight.remove(key)
         if let image {
@@ -524,6 +563,215 @@ final class MusicArtworkCache: ObservableObject {
         source.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
         out.unlockFocus()
         return out
+    }
+}
+
+/// The bass booster's settings: a lift for the deep bass, and a small cut above it so the sound doesn't turn muddy.
+enum BassLevel: Int, CaseIterable, Identifiable {
+    case off = 0, low, medium, high
+    var id: Int { rawValue }
+    var name: String {
+        switch self {
+        case .off: return "Off"
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        }
+    }
+    /// dB added below about 80 Hz.
+    var lift: Double { Double(rawValue) * 3 }
+    /// dB taken away around 250 Hz.
+    var mudCut: Double { Double(rawValue) * -1 }
+}
+
+/// The equalizer settings remembered for one speaker or headphone set.
+struct SoundProfile: Codable, Equatable {
+    var gains: [Double]
+    var preamp: Double           // the one set by hand
+    var presetName: String
+    var eqEnabled: Bool
+    var autoPreamp: Bool
+    var bass: Double
+    var treble: Double
+    var bassLevel: Int
+    var headphoneMode: Bool
+    var headphoneAmount: Double
+    var compressorOn: Bool
+    var compressorAmount: Double
+    var limiterOn: Bool
+    var loudness: Double
+}
+
+/// The sums behind headphone mode. Below about 700 Hz, part of the difference between the two sides is taken away,
+/// which is what hearing each speaker with both ears does. Sounds in the middle, such as most singing, are not
+/// changed at all. `target` is set on the main thread; everything else belongs to the audio thread.
+final class CrossfeedKernel {
+    static let shared = CrossfeedKernel()
+    /// How much of the low sound crosses over: 0 (off) to 0.4.
+    var target: Float = 0
+    private var current: Float = 0
+    private var low: Float = 0
+    private var smoothing: Float = 0.095
+
+    private init() {}
+
+    func prepare(sampleRate: Double) {
+        smoothing = Float(1 - exp(-2 * Double.pi * 700 / sampleRate))
+        low = 0
+    }
+
+    func process(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, frames: Int) {
+        let goal = target
+        if goal == 0 && current < 0.0001 {
+            current = 0
+            low = 0
+            return
+        }
+        let k = smoothing
+        var amount = current
+        var difference = low
+        for n in 0..<frames {
+            amount += (goal - amount) * 0.001      // a short glide, so switching it on and off doesn't click
+            let l = left[n]
+            let r = right[n]
+            difference += ((l - r) - difference) * k
+            let cross = amount * difference
+            left[n] = l - cross
+            right[n] = r + cross
+        }
+        current = amount
+        low = difference
+    }
+}
+
+/// Headphone mode as a sound effect the player's engine can use. It runs inside Mizzle; nothing is installed.
+final class CrossfeedUnit: AUAudioUnit {
+    static let component = AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: 0x63726664,          // 'crfd'
+        componentManufacturer: 0x4D7A6C41, componentFlags: 0, componentFlagsMask: 0) // 'MzlA'
+
+    /// Makes the effect, registering it with the system the first time.
+    static func makeNode() -> AVAudioUnitEffect {
+        AUAudioUnit.registerSubclass(CrossfeedUnit.self, as: component, name: "Mizzle: Headphone mode", version: 1)
+        return AVAudioUnitEffect(audioComponentDescription: component)
+    }
+
+    /// Where the incoming sound is put. The list is asked for once and kept: asking the buffer for it again sets
+    /// its sizes back, and the system then refuses to fill it.
+    private final class Scratch {
+        var buffer: AVAudioPCMBuffer?
+        var list: UnsafeMutablePointer<AudioBufferList>?
+        var channels: UnsafePointer<UnsafeMutablePointer<Float>>?
+        var capacity: UInt32 = 0
+    }
+
+    /// Whether the effect lets sound through on this Mac, found out once with a short tone that isn't heard.
+    static let works: Bool = {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2),
+              let tone = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192),
+              let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024),
+              let wave = tone.floatChannelData, let heard = out.floatChannelData else { return false }
+        tone.frameLength = 8192
+        for i in 0..<8192 {
+            let v = Float(sin(Double(i) * 0.06)) * 0.25
+            wave[0][i] = v
+            wave[1][i] = v
+        }
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let effect = makeNode()
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+            engine.attach(player)
+            engine.attach(effect)
+            engine.connect(player, to: effect, format: format)
+            engine.connect(effect, to: engine.mainMixerNode, format: format)
+            try engine.start()
+            player.scheduleBuffer(tone, at: nil, options: [], completionHandler: nil)
+            player.play()
+            var peak: Float = 0
+            for _ in 0..<5 {
+                guard try engine.renderOffline(1024, to: out) == .success else { break }
+                for i in 0..<Int(out.frameLength) { peak = max(peak, min(abs(heard[0][i]), abs(heard[1][i]))) }
+            }
+            engine.stop()
+            return peak > 0.1
+        } catch {
+            return false
+        }
+    }()
+
+    private let scratch = Scratch()
+    private var inputList: AUAudioUnitBusArray!
+    private var outputList: AUAudioUnitBusArray!
+
+    override init(componentDescription: AudioComponentDescription,
+                  options: AudioComponentInstantiationOptions = []) throws {
+        try super.init(componentDescription: componentDescription, options: options)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FormatNotSupported))
+        }
+        let input = try AUAudioUnitBus(format: format)
+        let output = try AUAudioUnitBus(format: format)
+        inputList = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [input])
+        outputList = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [output])
+        maximumFramesToRender = 4096
+    }
+
+    override var inputBusses: AUAudioUnitBusArray { inputList }
+    override var outputBusses: AUAudioUnitBusArray { outputList }
+
+    override func allocateRenderResources() throws {
+        try super.allocateRenderResources()
+        let format = outputList[0].format
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maximumFramesToRender)
+        buffer?.frameLength = maximumFramesToRender
+        scratch.buffer = buffer
+        scratch.list = buffer?.mutableAudioBufferList
+        scratch.channels = buffer?.floatChannelData
+        scratch.capacity = maximumFramesToRender
+        CrossfeedKernel.shared.prepare(sampleRate: format.sampleRate)
+    }
+
+    override func deallocateRenderResources() {
+        super.deallocateRenderResources()
+        scratch.list = nil
+        scratch.channels = nil
+        scratch.buffer = nil
+    }
+
+    override var internalRenderBlock: AUInternalRenderBlock {
+        let scratch = self.scratch
+        let kernel = CrossfeedKernel.shared
+        return { _, timestamp, frameCount, _, outputData, _, pullInput in
+            guard let pullInput = pullInput else { return kAudioUnitErr_NoConnection }
+            guard let list = scratch.list, let channels = scratch.channels else { return kAudioUnitErr_Uninitialized }
+            guard frameCount <= scratch.capacity else { return kAudioUnitErr_TooManyFramesToProcess }
+            let bytes = frameCount * UInt32(MemoryLayout<Float>.size)
+            let input = UnsafeMutableAudioBufferListPointer(list)
+            for i in 0..<input.count {
+                input[i].mData = UnsafeMutableRawPointer(channels[i])
+                input[i].mDataByteSize = bytes
+            }
+            var flags = AudioUnitRenderActionFlags()
+            let status = pullInput(&flags, timestamp, frameCount, 0, list)
+            guard status == noErr else { return status }
+            let output = UnsafeMutableAudioBufferListPointer(outputData)
+            for i in 0..<min(input.count, output.count) {
+                guard let from = input[i].mData else { continue }
+                if let to = output[i].mData {
+                    if to != from { memcpy(to, from, Int(bytes)) }
+                } else {
+                    output[i].mData = from
+                }
+                output[i].mDataByteSize = bytes
+            }
+            if output.count >= 2, let l = output[0].mData, let r = output[1].mData {
+                kernel.process(l.assumingMemoryBound(to: Float.self), r.assumingMemoryBound(to: Float.self),
+                               frames: Int(frameCount))
+            }
+            return noErr
+        }
     }
 }
 
@@ -625,6 +873,8 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var watched: [WatchedFolder] = [] { didSet { scheduleSave() } }
     /// Listening history, newest first (only recorded while it is switched on).
     @Published private(set) var history: [PlayEvent] = []
+    /// The songs last saved by the tag editor, with what their tags were before. Kept until Mizzle quits.
+    @Published private(set) var undoableSave: [(track: MusicTrack, undo: SongTags.Changes)] = []
     @Published private(set) var customPresets: [String: [Double]] = [:] { didSet { scheduleSave() } }
 
     // Settings
@@ -643,7 +893,7 @@ final class MusicPlayer: ObservableObject {
     @Published var crossfade: Double = 0 { didSet { setting(crossfade, "musicCrossfade") } }
     @Published var rate: Double = 1 { didSet { timePitch.rate = Float(rate); setting(rate, "musicRate"); updateNowPlayingInfo() } }
     @Published var balance: Double = 0 { didSet { for d in decks { d.node.pan = Float(balance) }; setting(balance, "musicBalance") } }
-    @Published var mono = false { didSet { setting(mono, "musicMono"); if graphBuilt { connectChain() } } }
+    @Published var mono = false { didSet { setting(mono, "musicMono"); if mono != oldValue { rebuildChain() } } }
     @Published var bassBoost: Double = 0 { didSet { autoPreampFollow(); applyTone(); setting(bassBoost, "musicBass") } }
     @Published var trebleBoost: Double = 0 { didSet { autoPreampFollow(); applyTone(); setting(trebleBoost, "musicTreble") } }
     // Extras after the equalizer: compressor, limiter, loudness compensation and the A/B compare switch.
@@ -658,6 +908,7 @@ final class MusicPlayer: ObservableObject {
             } else if oldValue {
                 preamp = manualPreamp
             }
+            applyBooster()
         }
     }
     private var manualPreamp: Double = 0
@@ -665,8 +916,44 @@ final class MusicPlayer: ObservableObject {
     @Published var compressorAmount: Double = 0.4 { didSet { applyDynamics(); setting(compressorAmount, "musicCompAmount") } }
     @Published var limiterOn = false { didSet { applyDynamics(); setting(limiterOn, "musicLimiterOn") } }
     @Published var loudComp: Double = 0 { didSet { applyLoudness(); setting(loudComp, "musicLoudComp") } }
+    /// The bass booster (see BassLevel). While it is on, the limiter works too, whatever its own switch says.
+    @Published var bassLevel = BassLevel.off { didSet { applyBooster(); applyDynamics(); setting(bassLevel.rawValue, "musicBassLevel") } }
+    var limiterActive: Bool { limiterOn || midnight || bassLevel != .off }
+    /// Midnight mode: evens out the volume, holds back the deep bass and brings voices forward a little. It works on
+    /// top of the other settings without changing them, so they are all still there when it is switched off.
+    @Published var midnight = false { didSet { applyBooster(); applyDynamics(); setting(midnight, "musicMidnight") } }
+    /// The bass booster rests while midnight mode is on.
+    var boosterWorking: Bool { bassLevel != .off && !midnight }
+    /// Headphone mode: lets a little of each side reach the other ear, as with speakers.
+    @Published var headphoneMode = false {
+        didSet {
+            // The effect is tried out silently first; if it doesn't let sound through, it is never used.
+            if headphoneMode && !CrossfeedUnit.works {
+                headphoneMode = false
+                headphonesUnavailable = true
+            }
+            applyHeadphoneMode()
+            setting(headphoneMode, "musicHeadphonesOn")
+            if headphoneMode != oldValue { rebuildChain() }
+        }
+    }
+    @Published private(set) var headphonesUnavailable = false
+    @Published var headphoneAmount: Double = 0.5 { didSet { applyHeadphoneMode(); setting(headphoneAmount, "musicHeadphoneAmount") } }
+    /// Keeps separate equalizer settings for each speaker or headphone set, and swaps them when the output changes.
+    @Published var perOutput = false {
+        didSet {
+            setting(perOutput, "musicPerOutput")
+            if perOutput && !oldValue && profilesReady { profileKey = activeOutput()?.id }
+        }
+    }
+    @Published private(set) var activeOutputName = ""
+    private var profilesReady = false
+    /// The output that the settings in use now belong to.
+    private var profileKey: String? {
+        didSet { UserDefaults.standard.set(profileKey, forKey: "musicProfileKey") }
+    }
     /// Not saved: when on, the equalizer and tone controls are bypassed and the level is matched so only the tone changes.
-    @Published var compareFlat = false { didSet { applyEQ(); applyTone() } }
+    @Published var compareFlat = false { didSet { applyEQ(); applyTone(); applyBooster() } }
     @Published var levelling = false { didSet { setting(levelling, "musicLevelling") } }
     @Published var eqPerAlbum = false { didSet { setting(eqPerAlbum, "musicEQPerAlbum") } }
     @Published var titleInMenuBar = false { didSet { setting(titleInMenuBar, "musicTitleInMenuBar") } }
@@ -704,6 +991,8 @@ final class MusicPlayer: ObservableObject {
     private let eq = AVAudioUnitEQ(numberOfBands: 12)
     private let eq2 = AVAudioUnitEQ(numberOfBands: 12)
     private let loud = AVAudioUnitEQ(numberOfBands: 2)
+    private let booster = AVAudioUnitEQ(numberOfBands: 3)
+    private let crossfeed = CrossfeedUnit.makeNode()
     private let comp = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
         componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_DynamicsProcessor,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
@@ -769,6 +1058,7 @@ final class MusicPlayer: ObservableObject {
         restoreLibrary()
         setupRemote()
         startWatching()
+        watchOutputs()
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             self?.engineConfigChanged()
         }
@@ -846,6 +1136,8 @@ extension MusicPlayer {
         engine.attach(eq)
         engine.attach(eq2)
         engine.attach(loud)
+        engine.attach(booster)
+        engine.attach(crossfeed)
         engine.attach(comp)
         engine.attach(limiter)
         for i in 0..<Self.bandCount {
@@ -875,8 +1167,25 @@ extension MusicPlayer {
         lt.frequency = 9000
         lt.gain = 0
         lt.bypass = false
+        let rumble = booster.bands[0]
+        rumble.filterType = .highPass            // nothing useful lives below this, and boosting it wastes power
+        rumble.frequency = 25
+        rumble.bypass = false
+        let deep = booster.bands[1]
+        deep.filterType = .lowShelf
+        deep.frequency = 80
+        deep.gain = 0
+        deep.bypass = false
+        let mud = booster.bands[2]
+        mud.filterType = .parametric
+        mud.frequency = 250
+        mud.bandwidth = 1
+        mud.gain = 0
+        mud.bypass = false
+        booster.bypass = true
         connectChain()
         graphBuilt = true
+        applyBooster()
         applyTone()
         applyEQ()
         applyDynamics()
@@ -891,16 +1200,53 @@ extension MusicPlayer {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: mono ? 1 : 2) else { return }
         engine.connect(submix, to: timePitch, format: format)
         engine.connect(timePitch, to: tone, format: format)
-        engine.connect(tone, to: eq, format: format)
+        engine.connect(tone, to: booster, format: format)
+        engine.connect(booster, to: eq, format: format)
         engine.connect(eq, to: eq2, format: format)
         engine.connect(eq2, to: loud, format: format)
-        engine.connect(loud, to: comp, format: format)
+        // The headphone effect is only in the way of the sound while it is switched on (and never in mono,
+        // where both sides are the same).
+        if mono || !headphoneMode {
+            engine.connect(loud, to: comp, format: format)
+        } else {
+            engine.connect(loud, to: crossfeed, format: format)
+            engine.connect(crossfeed, to: comp, format: format)
+        }
         engine.connect(comp, to: limiter, format: format)
         engine.connect(limiter, to: engine.mainMixerNode, format: format)
         if let stereo = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2) {
             for (i, d) in decks.enumerated() where d.file == nil {
                 engine.connect(d.node, to: submix, fromBus: 0, toBus: i, format: stereo)
             }
+        }
+    }
+
+    /// Connects the effects again after one is added or taken out. The sound engine has to be stopped for that,
+    /// so the song is then carried on from the same spot.
+    fileprivate func rebuildChain() {
+        guard graphBuilt else { return }
+        abortCrossfade()
+        invalidatePreload()
+        let deck = decks[active]
+        let wasPlaying = isPlaying
+        let frame = wasPlaying ? frameOf(deck) : 0
+        switchingOutput = true
+        outputSwitchGeneration += 1
+        let generation = outputSwitchGeneration
+        engine.stop()
+        connectChain()
+        if wasPlaying {
+            do {
+                try ensureEngine()
+                scheduleAndPlay(deck, from: frame)
+            } catch {
+                isPlaying = false
+                errorText = "The sound could not be restarted. Press play to try again."
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.outputSwitchGeneration == generation else { return }
+            self.switchingOutput = false
         }
     }
 
@@ -923,6 +1269,11 @@ extension MusicPlayer {
         compressorAmount = d.object(forKey: "musicCompAmount") as? Double ?? 0.4
         limiterOn = d.bool(forKey: "musicLimiterOn")
         loudComp = d.double(forKey: "musicLoudComp")
+        bassLevel = BassLevel(rawValue: d.integer(forKey: "musicBassLevel")) ?? .off
+        midnight = d.bool(forKey: "musicMidnight")
+        headphoneAmount = d.object(forKey: "musicHeadphoneAmount") as? Double ?? 0.5
+        headphoneMode = d.bool(forKey: "musicHeadphonesOn")
+        perOutput = d.bool(forKey: "musicPerOutput")
         eqPerAlbum = d.bool(forKey: "musicEQPerAlbum")
         titleInMenuBar = d.bool(forKey: "musicTitleInMenuBar")
         hideWhenLocked = d.bool(forKey: "musicHideWhenLocked")
@@ -962,7 +1313,33 @@ extension MusicPlayer {
     var eqLevelChange: Double {
         let bandAverage = eqEnabled ? gains.reduce(0, +) / Double(max(1, gains.count)) : 0
         let pre = eqEnabled ? preamp : 0
-        return max(-18, min(18, pre + bandAverage + (bassBoost + trebleBoost) * 0.25))
+        let boosted = boosterWorking ? boosterTrim + bassLevel.lift * 0.25 : 0
+        return max(-18, min(18, pre + bandAverage + (bassBoost + trebleBoost) * 0.25 + boosted))
+    }
+
+    /// The booster turns everything down by half of what it adds (all of it with Auto preamp on), to leave room for the bass.
+    fileprivate var boosterTrim: Double { autoPreampOn ? -bassLevel.lift : -bassLevel.lift / 2 }
+
+    fileprivate func applyBooster() {
+        guard graphBuilt else { return }
+        if midnight {
+            booster.bands[1].gain = -6               // deep bass is what carries through walls
+            booster.bands[2].frequency = 2500        // where voices are clearest
+            booster.bands[2].gain = 2
+            booster.globalGain = 0
+        } else {
+            booster.bands[1].gain = Float(bassLevel.lift)
+            booster.bands[2].frequency = 250
+            booster.bands[2].gain = Float(bassLevel.mudCut)
+            booster.globalGain = bassLevel == .off ? 0 : Float(boosterTrim)
+        }
+        booster.bypass = (bassLevel == .off && !midnight) || compareFlat
+        applyLoudness()
+    }
+
+    fileprivate func applyHeadphoneMode() {
+        let amount = max(0, min(1, headphoneAmount))
+        CrossfeedKernel.shared.target = headphoneMode ? Float(0.12 + 0.28 * amount) : 0
     }
 
     /// Loudness compensation lifts bass and treble more the lower the volume is. In compare mode the two shelves are
@@ -970,7 +1347,7 @@ extension MusicPlayer {
     fileprivate func applyLoudness() {
         guard graphBuilt else { return }
         let quiet = max(0, 1 - volume)
-        loud.bands[0].gain = compareFlat ? 0 : Float(loudComp * quiet * 9)
+        loud.bands[0].gain = compareFlat || midnight ? 0 : Float(loudComp * quiet * 9)
         loud.bands[1].gain = compareFlat ? 0 : Float(loudComp * quiet * 5)
         loud.globalGain = compareFlat ? Float(eqLevelChange) : 0
     }
@@ -978,12 +1355,13 @@ extension MusicPlayer {
     /// Compressor (evens out quiet and loud parts) and peak limiter (stops peaks clipping).
     fileprivate func applyDynamics() {
         guard graphBuilt else { return }
-        comp.bypass = !compressorOn
-        limiter.bypass = !limiterOn
+        comp.bypass = !compressorOn && !midnight
+        limiter.bypass = !limiterActive
         func set(_ unit: AVAudioUnitEffect, _ id: AudioUnitParameterID, _ v: Double) {
             AudioUnitSetParameter(unit.audioUnit, id, kAudioUnitScope_Global, 0, AudioUnitParameterValue(v), 0)
         }
-        let a = max(0, min(1, compressorAmount))
+        var a = max(0, min(1, compressorAmount))
+        if midnight { a = compressorOn ? max(0.8, a) : 0.8 }
         set(comp, kDynamicsProcessorParam_Threshold, -10 - 20 * a)
         set(comp, kDynamicsProcessorParam_HeadRoom, 15 - 12 * a)
         set(comp, kDynamicsProcessorParam_AttackTime, 0.01)
@@ -996,10 +1374,11 @@ extension MusicPlayer {
 
     /// The most the sliders can lift the loudest frequency, in dB. Above zero, loud songs may clip.
     var peakBoost: Double {
-        guard eqEnabled else { return 0 }
+        let boosted = boosterWorking ? bassLevel.lift + boosterTrim : 0
+        guard eqEnabled else { return max(0, bassBoost, trebleBoost) + boosted }
         let band = max(0, gains.max() ?? 0)
         let tone = max(0, bassBoost, trebleBoost)
-        return preamp + band + tone
+        return preamp + band + tone + boosted
     }
 
     fileprivate func autoPreampFollow() {
@@ -1023,6 +1402,7 @@ extension MusicPlayer {
         guard uid != outputUID else { return }
         outputUID = uid
         UserDefaults.standard.set(uid, forKey: "musicOutputUID")
+        outputMayHaveChanged()
         let deck = decks[active]
         let wasPlaying = isPlaying
         let frame = wasPlaying ? frameOf(deck) : 0
@@ -1044,6 +1424,76 @@ extension MusicPlayer {
             guard let self, self.outputSwitchGeneration == generation else { return }     // a newer switch is under way
             self.switchingOutput = false
         }
+    }
+
+    // MARK: Settings for each output
+
+    /// The speakers or headphones in use: the ones chosen in Options if they are connected, otherwise the Mac's own choice.
+    fileprivate func activeOutput() -> AudioOutput? {
+        let all = AudioOutputs.list()
+        if !outputUID.isEmpty, let chosen = all.first(where: { $0.id == outputUID }) { return chosen }
+        guard let device = AudioOutputs.defaultDevice() else { return nil }
+        return all.first(where: { $0.deviceID == device })
+    }
+
+    /// Called once at launch: notices when headphones are plugged in, or the Mac's output is changed.
+    fileprivate func watchOutputs() {
+        profileKey = UserDefaults.standard.string(forKey: "musicProfileKey")
+        profilesReady = true
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+            var address = AudioObjectPropertyAddress(mSelector: selector,
+                                                     mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main) { [weak self] _, _ in
+                self?.outputMayHaveChanged()
+            }
+        }
+        outputMayHaveChanged()
+    }
+
+    /// Puts away the settings of the old output and brings out the new one's. An output used for the first time
+    /// starts with the settings in use now.
+    fileprivate func outputMayHaveChanged() {
+        guard profilesReady, let now = activeOutput() else { return }
+        if activeOutputName != now.name { activeOutputName = now.name }
+        guard perOutput, now.id != profileKey else { return }
+        var saved = savedProfiles()
+        if let old = profileKey { saved[old] = currentProfile() }
+        profileKey = now.id
+        if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: "musicOutputProfiles") }
+        if let profile = saved[now.id] { use(profile) }
+    }
+
+    private func savedProfiles() -> [String: SoundProfile] {
+        guard let data = UserDefaults.standard.data(forKey: "musicOutputProfiles") else { return [:] }
+        return (try? JSONDecoder().decode([String: SoundProfile].self, from: data)) ?? [:]
+    }
+
+    private func currentProfile() -> SoundProfile {
+        SoundProfile(gains: gains, preamp: autoPreampOn ? manualPreamp : preamp, presetName: presetName,
+                     eqEnabled: eqEnabled, autoPreamp: autoPreampOn, bass: bassBoost, treble: trebleBoost,
+                     bassLevel: bassLevel.rawValue, headphoneMode: headphoneMode, headphoneAmount: headphoneAmount,
+                     compressorOn: compressorOn, compressorAmount: compressorAmount, limiterOn: limiterOn,
+                     loudness: loudComp)
+    }
+
+    private func use(_ p: SoundProfile) {
+        autoPreampOn = false             // so the preamp set by hand can be put back first
+        if let g = Self.resample(p.gains) { gains = g }
+        presetName = p.presetName
+        eqEnabled = p.eqEnabled
+        bassBoost = p.bass
+        trebleBoost = p.treble
+        preamp = p.preamp
+        autoPreampOn = p.autoPreamp
+        bassLevel = BassLevel(rawValue: p.bassLevel) ?? .off
+        headphoneAmount = p.headphoneAmount
+        headphoneMode = p.headphoneMode
+        compressorAmount = p.compressorAmount
+        compressorOn = p.compressorOn
+        limiterOn = p.limiterOn
+        loudComp = p.loudness
+        if let t = nowPlaying { applyEQMemory(for: t) }      // settings remembered for an album still come first
     }
 
     /// Points the engine at the chosen device; if it is not there (unplugged), the Mac's own output is used.
@@ -1725,9 +2175,17 @@ extension MusicPlayer {
         }
         if basic, let all = try? await asset.load(.metadata) {
             for item in all {
-                // Skip items that cannot be a ReplayGain tag before paying for an async load on each one.
-                if item.commonKey != nil { continue }
                 let rawID = (item.identifier?.rawValue ?? "").lowercased()
+                if tags.number == nil && isTrackNumber(rawID) {
+                    tags.number = await trackNumber(from: item)
+                    continue
+                }
+                if tags.genre == nil && isGenre(rawID) {
+                    tags.genre = await genre(from: item)
+                    continue
+                }
+                // Skip items that cannot be a ReplayGain tag before paying for an async load on each one.
+                if item.commonKey != nil || tags.replayGain != nil { continue }
                 if rawID.hasPrefix("id3/") && !rawID.contains("txxx") { continue }
                 let attributes = (try? await item.load(.extraAttributes)) ?? nil
                 let info = (attributes?[.info] as? String) ?? ""
@@ -1735,7 +2193,7 @@ extension MusicPlayer {
                 guard name.lowercased().contains("replaygain_track_gain") else { continue }
                 if let text = (try? await item.load(.stringValue)) ?? nil {
                     let digits = text.filter { "-+.0123456789".contains($0) }
-                    if let value = Double(digits) { tags.replayGain = value; break }
+                    if let value = Double(digits) { tags.replayGain = value }
                 }
             }
         }
@@ -1763,6 +2221,102 @@ extension MusicPlayer {
     var lazyMode: Bool { tracks.count > Self.lazyThreshold }
     func hasTags(_ t: MusicTrack) -> Bool { metaCache[t.url.path] != nil }
     func prefetchTracks(_ list: [MusicTrack]) { requestTags(list.reversed()) }
+
+    /// Whether a tag holds the genre: TCON or TCO in MP3, ©gen or gnre in M4A, GENRE in FLAC.
+    private static func isGenre(_ rawID: String) -> Bool {
+        ["tcon", "tco", "gnre", "genre", "\u{A9}gen", "%a9gen"].contains { rawID.hasSuffix($0) }
+    }
+
+    private static func genre(from item: AVMetadataItem) async -> String? {
+        if let text = (try? await item.load(.stringValue)) ?? nil {
+            let clean = SongTags.genreName(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !clean.isEmpty { return clean }
+        }
+        // Older M4A files keep a number instead, counted from 1.
+        if let data = (try? await item.load(.dataValue)) ?? nil, data.count == 2 {
+            let bytes = [UInt8](data)
+            let n = Int(bytes[0]) * 256 + Int(bytes[1]) - 1
+            if SongTags.genres.indices.contains(n) { return SongTags.genres[n] }
+        }
+        return nil
+    }
+
+    /// Whether a tag holds the track number: TRCK or TRK in MP3, trkn in M4A, TRACKNUMBER in FLAC.
+    private static func isTrackNumber(_ rawID: String) -> Bool {
+        let name = rawID.replacingOccurrences(of: "%20", with: "").replacingOccurrences(of: " ", with: "")
+        return ["trck", "trk", "trkn", "tracknumber"].contains { name.hasSuffix($0) }
+    }
+
+    /// Reads "7", "07" or "7/14" as 7. M4A files keep the number as bytes: two empty, then the number, then the total.
+    private static func trackNumber(from item: AVMetadataItem) async -> Int? {
+        if let text = (try? await item.load(.stringValue)) ?? nil {
+            let digits = text.trimmingCharacters(in: .whitespaces).prefix { "0123456789".contains($0) }
+            if let n = Int(digits), n > 0 { return n }
+        }
+        if let data = (try? await item.load(.dataValue)) ?? nil, data.count >= 4 {
+            let bytes = [UInt8](data)
+            let n = Int(bytes[2]) * 256 + Int(bytes[3])
+            if bytes[0] == 0 && bytes[1] == 0 && n > 0 { return n }
+        }
+        return nil
+    }
+
+    /// The file's size and modification date as text. It changes when the file is edited or replaced.
+    /// nil when the file can't be found. The "v3" goes up when Mizzle starts reading more from each song
+    /// (v2: track numbers, v3: genres), so every song is then read again once.
+    static func fileStamp(_ path: String) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let date = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "v3|\(size)|\(date)"
+    }
+
+    /// Reads a song's tags and notes which version of the file they came from. If the file changed while it was
+    /// being read, the stamp is left out, so the song is read again next time.
+    fileprivate static func readStampedTags(url: URL) async -> MusicTags {
+        let before = fileStamp(url.path)
+        var tags = await readTags(url: url)
+        tags.stamp = before == fileStamp(url.path) ? before : nil
+        return tags
+    }
+
+    /// Reads songs again if their files have changed since their tags were remembered (or all of them, with `force`).
+    /// The files are checked in the background. Files that can't be found keep the details they have.
+    fileprivate func refreshChangedTags(_ list: [MusicTrack], force: Bool = false) {
+        var known: [(track: MusicTrack, stamp: String?)] = []
+        for t in list where !t.temporary {
+            if let tags = metaCache[t.url.path] { known.append((track: t, stamp: tags.stamp)) }
+        }
+        guard !known.isEmpty else { return }
+        let songs = known
+        DispatchQueue.global(qos: .utility).async {
+            var changed: [MusicTrack] = []
+            for song in songs {
+                guard let now = MusicPlayer.fileStamp(song.track.url.path) else { continue }
+                if force || now != song.stamp { changed.append(song.track) }
+            }
+            guard !changed.isEmpty else { return }
+            let stale = changed
+            DispatchQueue.main.async { MusicPlayer.shared.readAgain(stale) }
+        }
+    }
+
+    private func readAgain(_ stale: [MusicTrack]) {
+        let paths = stale.map { $0.url.path }
+        for path in paths {
+            metaCache[path] = nil
+            trimCache[path] = nil
+        }
+        MusicArtworkCache.shared.forget(paths: paths)
+        requestTags(stale.reversed(), trim: lazyMode)
+        if let t = nowPlaying, paths.contains(t.url.path) { loadExtras(for: t) }
+    }
+
+    /// Tidy > Reload tags from files.
+    func reloadTags() {
+        guard !libraryHidden else { return }
+        refreshChangedTags(tracks, force: true)
+    }
 
     /// Asks for the tags of songs to be read, a few at a time, newest request first.
     fileprivate func requestTags(_ list: [MusicTrack], trim: Bool = true) {
@@ -1802,7 +2356,7 @@ extension MusicPlayer {
             guard let url = metaPending[id] else { continue }
             metaRunning += 1
             Task.detached {
-                let tags = await MusicPlayer.readTags(url: url)
+                let tags = await MusicPlayer.readStampedTags(url: url)
                 await MainActor.run {
                     let player = MusicPlayer.shared
                     player.metaPending[id] = nil
@@ -1888,7 +2442,8 @@ extension MusicPlayer {
             var out: [String: CachedTag] = [:]
             out.reserveCapacity(snapshot.count)
             for (path, tags) in snapshot {
-                out[path] = CachedTag(t: tags.title, a: tags.artist, b: tags.album, d: tags.duration, g: tags.replayGain)
+                out[path] = CachedTag(t: tags.title, a: tags.artist, b: tags.album, d: tags.duration, g: tags.replayGain,
+                                      n: tags.number, e: tags.genre, s: tags.stamp)
             }
             guard let json = try? JSONEncoder().encode(out) else { return }
             let fm = FileManager.default
@@ -1915,13 +2470,16 @@ extension MusicPlayer {
         for (path, c) in dict where metaCache[path] == nil {
             var tags = MusicTags()
             tags.title = c.t; tags.artist = c.a; tags.album = c.b; tags.duration = c.d; tags.replayGain = c.g
+            tags.number = c.n
+            tags.genre = c.e
+            tags.stamp = c.s
             metaCache[path] = tags
         }
     }
 
     fileprivate func loadMetadata(for id: UUID, url: URL) {
         Task.detached {
-            let tags = await MusicPlayer.readTags(url: url)
+            let tags = await MusicPlayer.readStampedTags(url: url)
             await MainActor.run { MusicPlayer.shared.applyMetadata(id: id, path: url.path, tags: tags) }
         }
     }
@@ -1958,9 +2516,16 @@ extension MusicPlayer {
     }
 
     fileprivate func fill(_ track: inout MusicTrack, from tags: MusicTags) {
-        if let title = tags.title, !title.isEmpty { track.title = title }
-        if let artist = tags.artist { track.artist = artist }
-        if let album = tags.album { track.album = album }
+        // A tag the file no longer has is cleared, so nothing old stays behind.
+        if let title = tags.title, !title.isEmpty {
+            track.title = title
+        } else {
+            track.title = track.url.deletingPathExtension().lastPathComponent
+        }
+        track.artist = tags.artist ?? ""
+        track.album = tags.album ?? ""
+        track.number = tags.number ?? 0
+        track.genre = tags.genre ?? ""
         if tags.duration > 0 { track.duration = tags.duration }
         applyEdit(&track)
     }
@@ -1991,6 +2556,37 @@ extension MusicPlayer {
         MusicArtworkCache.shared.forget(tracks[i].url)
         updateNowPlayingInfo()
         scheduleSave()
+    }
+
+    /// Called after the tag editor has saved songs: anything kept only inside Mizzle for them is dropped, because
+    /// the files now have it, and the songs are read again.
+    func tagsSaved(_ saved: [(track: MusicTrack, undo: SongTags.Changes)]) {
+        guard !saved.isEmpty else { return }
+        undoableSave = saved.filter { !$0.undo.isEmpty }
+        for item in saved { edits[item.track.url.path] = nil }
+        let list = saved.map { $0.track }
+        refreshChangedTags(list, force: true)
+        requestTags(list, trim: lazyMode)
+        scheduleSave()
+    }
+
+    /// Tidy > Undo last tag save.
+    func undoTagSave() {
+        let list = undoableSave
+        guard !list.isEmpty else { return }
+        undoableSave = []
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failed = 0
+            for item in list {
+                do { try SongTags.write(item.track.url, item.undo, keepOld: false) } catch { failed += 1 }
+            }
+            let problems = failed
+            DispatchQueue.main.async {
+                let player = MusicPlayer.shared
+                player.refreshChangedTags(list.map { $0.track }, force: true)
+                if problems > 0 { player.errorText = "\(problems) of \(list.count) songs couldn't be put back." }
+            }
+        }
     }
 
     /// Goes back to what the song file says.
@@ -2186,6 +2782,7 @@ extension MusicPlayer {
         }
         tracks += added
         requestAllIfSmall(added)
+        refreshChangedTags(added)
         if autoplay, nothingPlaying, let first = added.first { play(first.id) }
     }
 
@@ -2257,7 +2854,32 @@ extension MusicPlayer {
         invalidatePreload()
     }
 
+    /// Keeps each album together, with its songs in track order. `ascending` turns the order of the albums around,
+    /// never the songs inside them. Songs with no track number come last in their album, by file name.
+    fileprivate func sortByTrackNumber(ascending: Bool) {
+        struct Entry {
+            let track: MusicTrack
+            let folder: String       // keeps apart two albums that share a name, such as "Greatest Hits"
+            let file: String
+        }
+        let entries = tracks.map { (t: MusicTrack) -> Entry in
+            Entry(track: t, folder: t.url.deletingLastPathComponent().path, file: t.url.lastPathComponent)
+        }
+        let sorted = entries.sorted { (a: Entry, b: Entry) -> Bool in
+            var order = a.track.album.localizedStandardCompare(b.track.album)
+            if order == .orderedSame { order = a.folder.localizedStandardCompare(b.folder) }
+            if order != .orderedSame { return (order == .orderedAscending) == ascending }
+            let x = a.track.number > 0 ? a.track.number : Int.max
+            let y = b.track.number > 0 ? b.track.number : Int.max
+            if x != y { return x < y }
+            return a.file.localizedStandardCompare(b.file) == .orderedAscending
+        }
+        tracks = sorted.map { $0.track }
+        invalidatePreload()
+    }
+
     func sort(by key: MusicSortKey, ascending: Bool) {
+        if key == .trackNumber { sortByTrackNumber(ascending: ascending); return }
         func text(_ t: MusicTrack) -> String {
             switch key {
             case .title: return t.title
@@ -2265,7 +2887,7 @@ extension MusicPlayer {
             case .album: return t.album
             case .fileName: return t.url.lastPathComponent
             case .format: return t.format
-            case .duration, .rating, .plays: return ""
+            case .trackNumber, .duration, .rating, .plays: return ""
             }
         }
         func number(_ t: MusicTrack) -> Double {
@@ -2309,7 +2931,15 @@ extension MusicPlayer {
         nowPlaying = nil
         duration = 0
         queue = []
+        // Forget what was read from these files too, so adding them again reads them afresh.
+        let paths = tracks.map { $0.url.path }
+        for path in paths {
+            metaCache[path] = nil
+            trimCache[path] = nil
+        }
+        MusicArtworkCache.shared.forget(paths: paths)
         tracks = []
+        scheduleTagSave()
         cleanupTemp()
     }
 
@@ -2478,6 +3108,7 @@ extension MusicPlayer {
         let list = paths.map { makeTrack(path: $0, checkExists: false) }
         tracks = list
         requestAllIfSmall(list)
+        refreshChangedTags(list)
         DispatchQueue.global(qos: .utility).async {
             let gone = Set(paths.filter { !FileManager.default.fileExists(atPath: $0) })
             guard !gone.isEmpty else { return }
@@ -2954,7 +3585,7 @@ private func musicTime(_ t: Double) -> String {
 struct MusicGoToSong: View {
     @ObservedObject var player: MusicPlayer
     var onDone: () -> Void
-    @State private var query = ""
+    @ViewState private var query = ""
     @FocusState private var focused: Bool
 
     private var results: [MusicTrack] {
@@ -3005,8 +3636,8 @@ struct MusicGoToSong: View {
 
 struct MusicPlayerPanel: View {
     @ObservedObject var player: MusicPlayer
-    @State private var tab = 0
-    @State private var showGoTo = false
+    @ViewState private var tab = 0
+    @ViewState private var showGoTo = false
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
 
@@ -3081,8 +3712,8 @@ struct MusicPlayerPanel: View {
 /// Recently played: each song play, newest first, with a button to play it again.
 struct MusicHistoryView: View {
     @ObservedObject var player: MusicPlayer
-    @State private var note: String?
-    @State private var confirmClear = false
+    @ViewState private var note: String?
+    @ViewState private var confirmClear = false
 
     var body: some View {
         if player.libraryHidden || (player.privacyMasked && player.vaultLocked) {
@@ -3349,7 +3980,7 @@ extension MusicPlayer {
 struct MusicAlarmsView: View {
     @ObservedObject var player: MusicPlayer
     @ObservedObject private var center = MusicAlarmCenter.shared
-    @State private var editing: MusicAlarm?
+    @ViewState private var editing: MusicAlarm?
 
     private var namesHidden: Bool { player.libraryHidden || (player.privacyMasked && player.vaultLocked) }
 
@@ -3423,7 +4054,7 @@ struct MusicAlarmsView: View {
 
 /// Adding or changing one music alarm.
 struct MusicAlarmEditor: View {
-    @State var alarm: MusicAlarm
+    @ViewState var alarm: MusicAlarm
     let playlists: [PlaylistData]
     let isNew: Bool
     var onSave: (MusicAlarm) -> Void
@@ -3866,8 +4497,8 @@ struct MusicSeekBar: View {
     @ObservedObject var player: MusicPlayer
     @ObservedObject var clock: MusicClock
     @StateObject private var waveform = MusicWaveformModel()
-    @State private var scrubbing = false
-    @State private var scrubValue = 0.0
+    @ViewState private var scrubbing = false
+    @ViewState private var scrubValue = 0.0
 
     private var position: Double { scrubbing ? scrubValue : clock.position }
     private var progress: CGFloat { CGFloat(min(1, max(0, position / max(player.duration, 1)))) }
@@ -3927,8 +4558,8 @@ struct MusicSeekBar: View {
 /// Lossy formats (MP3, AAC) have no bit depth. The bitrate is the average, worked out from file size and length.
 struct MusicAudioInfoView: View {
     let track: MusicTrack
-    @State private var facts: [(title: String, value: String)] = []
-    @State private var loaded = false
+    @ViewState private var facts: [(title: String, value: String)] = []
+    @ViewState private var loaded = false
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10, alignment: .leading)], alignment: .leading, spacing: 6) {
@@ -4070,7 +4701,7 @@ struct MusicFullVisualizerView: View {
         if tintFromArt, let tint = player.nowTint { return Color(nsColor: tint) }
         return Color.accentColor
     }
-    @State private var hintVisible = true
+    @ViewState private var hintVisible = true
 
     private func shiftStyle(_ delta: Int) {
         let all = MusicVisualStyle.allCases
@@ -4167,8 +4798,8 @@ final class VisualizerWindowController: NSObject {
 struct MusicNowPlayingView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("musicTintFromArt") private var tintFromArt = true
-    @State private var showQueue = true
-    @State private var showTechnical = true
+    @ViewState private var showQueue = true
+    @ViewState private var showTechnical = true
 
     private var accent: Color {
         tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor : Color.accentColor
@@ -4220,6 +4851,7 @@ struct MusicNowPlayingView: View {
                         HStack {
                             Label("Playback", systemImage: "slider.horizontal.3").font(.headline)
                             Spacer()
+                            MusicMidnightButton(player: player).controlSize(.small)
                             Text("\(player.rate, specifier: "%.2g")×").font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
                         extras
@@ -4401,6 +5033,9 @@ struct MusicTrackRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            Text(track.number > 0 ? "\(track.number)" : "")
+                .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
+                .frame(width: 26, alignment: .trailing)
             ZStack {
                 // No album art in the list: just a note (or a warning for a missing file).
                 Color.secondary.opacity(0.15)
@@ -4454,6 +5089,7 @@ enum MusicBrowse: Equatable {
     case all
     case artist(String)
     case album(String)
+    case genre(String)           // "" for songs with no genre
     case mostPlayed, neverPlayed, recentlyAdded, recentlyPlayed, topRated
 
     var title: String {
@@ -4461,6 +5097,7 @@ enum MusicBrowse: Equatable {
         case .all: return "All songs"
         case .artist(let n): return "Artist \u{201C}\(n)\u{201D}"
         case .album(let n): return "Album \u{201C}\(n)\u{201D}"
+        case .genre(let n): return n.isEmpty ? "No genre" : "Genre \u{201C}\(n)\u{201D}"
         case .mostPlayed: return "Most played"
         case .neverPlayed: return "Never played"
         case .recentlyAdded: return "Recently added"
@@ -4470,97 +5107,659 @@ enum MusicBrowse: Equatable {
     }
 }
 
-/// Change a song's title, artist, album or cover as Mizzle shows them. The song file itself is not touched.
-struct MusicTagEditor: View {
-    @ObservedObject var player: MusicPlayer
-    let track: MusicTrack
-    var onClose: () -> Void
-    @State private var title = ""
-    @State private var artist = ""
-    @State private var album = ""
-    @State private var newArt: Data?
-    @State private var clearArt = false
-    @ObservedObject private var art = MusicArtworkCache.shared
+/// The songs the tag editor was opened for.
+struct TagEditRequest: Identifiable {
+    let id = UUID()
+    let tracks: [MusicTrack]
+}
 
-    private var coverImage: NSImage? {
-        if clearArt { return nil }
-        if let newArt { return NSImage(data: newArt) }
-        if let data = player.edit(for: track)?.artwork { return NSImage(data: data) }
-        return art.image(for: track.url)
+/// One text a bulk fix would change.
+struct TagFixRow: Identifiable {
+    let id: String
+    let track: UUID
+    let field: TagField
+    let old: String
+    let new: String
+}
+
+/// What the tag editor is showing and what has been changed so far.
+final class TagEditModel: ObservableObject {
+    let player: MusicPlayer
+    let tracks: [MusicTrack]
+    @Published private(set) var loading = true
+    @Published private(set) var versions: [String] = []      // such as "MP3, ID3v2.3", with how many songs have it
+    @Published private(set) var unreadable: [String] = []
+    @Published private(set) var values: [TagField: String] = [:]
+    @Published private(set) var mixed = Set<TagField>()      // fields that differ between the songs
+    @Published private(set) var touched = Set<TagField>()    // fields you changed; only these are saved
+    @Published var extras: [ExtraTag] = []
+    @Published private(set) var cover: NSImage?
+    @Published private(set) var coversDiffer = false
+    @Published var numberSongs = false
+    @Published var added: [SongTags.NewTag] = []
+    @Published private(set) var saving: Int?                 // how many songs are done
+    @Published private(set) var problems: [String] = []
+    private var coverChange = SongTags.CoverChange.keep
+    private var infos: [UUID: SongTags.Info] = [:]
+    private var firstExtras: [ExtraTag] = []
+
+    init(player: MusicPlayer, tracks: [MusicTrack]) {
+        self.player = player
+        self.tracks = tracks
     }
 
+    var single: Bool { tracks.count == 1 }
+    private var writable: [MusicTrack] { tracks.filter { infos[$0.id]?.writable == true } }
+    var hasKeptEdits: Bool { tracks.contains { player.hasEdit($0) } }
+    var keptInside: Int { tracks.filter { !SongTags.canWrite($0.url) }.count }
+
+    /// Every field, or just the three that can be kept inside Mizzle when no file here can be written.
+    var fields: [TagField] {
+        let songs = writable
+        if songs.isEmpty { return [.title, .artist, .album] }
+        if songs.contains(where: { $0.url.pathExtension.lowercased() == "mp3" }) { return TagField.allCases }
+        return TagField.allCases.filter { $0.mp4 != nil }
+    }
+
+    var canSave: Bool {
+        if loading || saving != nil { return false }
+        if case .keep = coverChange {} else { return true }
+        return !touched.isEmpty || numberSongs || !added.isEmpty || extras != firstExtras || (hasKeptEdits && !writable.isEmpty)
+    }
+
+    func load() {
+        guard loading, infos.isEmpty else { return }
+        let songs = tracks
+        let keepCovers = songs.count <= 50
+        DispatchQueue.global(qos: .userInitiated).async {
+            var found: [UUID: SongTags.Info] = [:]
+            var failed: [String] = []
+            for t in songs {
+                if SongTags.canWrite(t.url) {
+                    do {
+                        var info = try SongTags.read(t.url)
+                        if !keepCovers { info.cover = nil }
+                        found[t.id] = info
+                        continue
+                    } catch let e as FixError {
+                        failed.append("\(t.url.lastPathComponent): \(e.message)")
+                    } catch {
+                        failed.append("\(t.url.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+                var info = SongTags.Info()
+                info.format = t.format
+                info.version = "kept inside Mizzle"
+                info.fields = [.title: t.title, .artist: t.artist, .album: t.album]
+                found[t.id] = info
+            }
+            let infos = found
+            let notRead = failed
+            DispatchQueue.main.async { self.show(infos, notRead) }
+        }
+    }
+
+    private func show(_ found: [UUID: SongTags.Info], _ failed: [String]) {
+        infos = found
+        unreadable = failed
+        var counts: [String: Int] = [:]
+        for info in found.values { counts["\(info.format), \(info.version)", default: 0] += 1 }
+        versions = counts.sorted { $0.value > $1.value }.map { single ? $0.key : "\($0.value) \u{00D7} \($0.key)" }
+        for field in TagField.allCases {
+            let all = Set(tracks.map { current(field, $0) })
+            if all.count == 1 { values[field] = all.first ?? "" } else { mixed.insert(field) }
+        }
+        if single, let first = tracks.first, let info = found[first.id] { extras = info.extras }
+        firstExtras = extras
+        let covers = Set(tracks.map { t -> Data? in player.edit(for: t)?.artwork ?? found[t.id]?.cover })
+        coversDiffer = covers.count > 1
+        if covers.count == 1, let data = covers.first ?? nil { cover = NSImage(data: data) }
+        loading = false
+    }
+
+    /// What a bulk fix would change: the song, the field, the text now and the text after.
+    func fixes(_ fix: TextFix, in field: TagField?, find: String, with new: String) -> [TagFixRow] {
+        var wanted: [TagField] = [.title, .artist, .album]
+        if let field = field { wanted = [field] }
+        var rows: [TagFixRow] = []
+        for t in tracks {
+            for f in wanted {
+                let old = current(f, t)
+                if old.isEmpty { continue }
+                let after = fix.apply(old, find: find, with: new)
+                if after != old { rows.append(TagFixRow(id: "\(t.id) \(f.rawValue)", track: t.id, field: f, old: old, new: after)) }
+            }
+        }
+        return rows
+    }
+
+    /// Whether a name is already used by a tag of this song.
+    func hasTag(named name: String) -> Bool {
+        let want = name.uppercased()
+        return added.contains { $0.name.uppercased() == want }
+            || extras.contains { $0.key.uppercased() == want || $0.key.uppercased() == "TXXX:" + want }
+    }
+
+    /// A field as it is now: what Mizzle keeps for the song if anything, otherwise what the file says.
+    private func current(_ field: TagField, _ t: MusicTrack) -> String {
+        if let kept = player.edit(for: t) {
+            switch field {
+            case .title: if let v = kept.title, !v.isEmpty { return v }
+            case .artist: if let v = kept.artist { return v }
+            case .album: if let v = kept.album { return v }
+            default: break
+            }
+        }
+        return infos[t.id]?.fields[field] ?? ""
+    }
+
+    func binding(_ field: TagField) -> Binding<String> {
+        Binding(get: { self.values[field] ?? "" }, set: { new in
+            if new != (self.values[field] ?? "") { self.change(field, new) }
+        })
+    }
+
+    func change(_ field: TagField, _ text: String) {
+        values[field] = text
+        touched.insert(field)
+    }
+
+    func isDifferent(_ field: TagField) -> Bool { mixed.contains(field) && !touched.contains(field) }
+
+    func setCover(_ data: Data) {
+        coverChange = .set(data)
+        cover = NSImage(data: data)
+        coversDiffer = false
+    }
+
+    func removeCover() {
+        coverChange = .remove
+        cover = nil
+        coversDiffer = false
+    }
+
+    /// Saves the changed fields, and what the file names say when a pattern is given. `done` runs if every song was saved.
+    func save(pattern: NamePattern?, underscores: Bool, fixes: [TagFixRow] = [], done: @escaping () -> Void) {
+        var jobs: [(track: MusicTrack, changes: SongTags.Changes)] = []
+        problems = []
+        for (i, t) in tracks.enumerated() {
+            var changes = SongTags.Changes()
+            let canWrite = infos[t.id]?.writable == true
+            // Anything kept only inside Mizzle goes into the file along with the new changes.
+            if canWrite, let kept = player.edit(for: t) {
+                for field in [TagField.title, .artist, .album] {
+                    let value = current(field, t)
+                    if value != (infos[t.id]?.fields[field] ?? "") { changes.fields[field] = value }
+                }
+                if let art = kept.artwork { changes.cover = .set(art) }
+            }
+            for field in touched { changes.fields[field] = (values[field] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            if numberSongs && !single { changes.fields[.track] = String(i + 1) }
+            if let pattern = pattern {
+                for (field, value) in pattern.read(t.url, underscores: underscores) ?? [:] { changes.fields[field] = value }
+            }
+            for row in fixes where row.track == t.id { changes.fields[row.field] = row.new }
+            if case .keep = coverChange {} else { changes.cover = coverChange }
+            changes.added = added
+            if single {
+                for (old, new) in zip(firstExtras, extras) where old.value != new.value { changes.extras[new.key] = new.value }
+            }
+            if changes.isEmpty { continue }
+            if canWrite { jobs.append((track: t, changes: changes)) } else { keepInside(t, changes) }
+        }
+        guard !jobs.isEmpty else { done(); return }
+        saving = 0
+        let work = jobs
+        let keepOld = jobs.count <= 500          // undo holds every old tag in memory, covers included
+        DispatchQueue.global(qos: .userInitiated).async {
+            var saved: [(track: MusicTrack, undo: SongTags.Changes)] = []
+            var failed: [String] = []
+            for (i, job) in work.enumerated() {
+                let name = job.track.url.lastPathComponent
+                do {
+                    let undo = try SongTags.write(job.track.url, job.changes, keepOld: keepOld)
+                    saved.append((track: job.track, undo: undo))
+                } catch let e as FixError {
+                    failed.append("\(name): \(e.message)")
+                } catch {
+                    failed.append("\(name): \(error.localizedDescription)")
+                }
+                let count = i + 1
+                DispatchQueue.main.async { self.saving = count }
+            }
+            let good = saved
+            let bad = failed
+            DispatchQueue.main.async {
+                self.saving = nil
+                self.problems = bad
+                self.player.tagsSaved(good)
+                if bad.isEmpty { done() }
+            }
+        }
+    }
+
+    /// For files whose tags can't be written: the title, artist, album and cover are remembered by Mizzle instead.
+    private func keepInside(_ t: MusicTrack, _ changes: SongTags.Changes) {
+        let title = changes.fields[.title] ?? current(.title, t)
+        var art: Data?
+        var clear = false
+        switch changes.cover {
+        case .keep: break
+        case .set(let data): art = data
+        case .remove: clear = true
+        }
+        player.editTags(for: t.id, title: title.isEmpty ? t.title : title,
+                        artist: changes.fields[.artist] ?? current(.artist, t),
+                        album: changes.fields[.album] ?? current(.album, t), artwork: art, clearArt: clear)
+    }
+
+    func useFileTags() {
+        for t in tracks { player.revertTags(for: t.id) }
+    }
+}
+
+/// Shows and changes the tags of one song or many, saving them into the files (MP3 and M4A). It can also fill
+/// them in from the file names.
+struct MusicTagEditor: View {
+    @StateObject private var model: TagEditModel
+    var onClose: () -> Void
+    @ViewState private var page = 0                  // 0 = tags, 1 = from file name, 2 = other tags, 3 = bulk fixes
+    @ViewState private var fix = TextFix.replace
+    @ViewState private var fixField: TagField? = .title
+    @ViewState private var findText = ""
+    @ViewState private var replaceText = ""
+    @ViewState private var newName = ""
+    @ViewState private var newValue = ""
+    @AppStorage("musicNamePattern") private var pattern = "{track} - {title} - {artist} - {album}"
+    @AppStorage("musicNameUnderscores") private var underscores = true
+
+    init(player: MusicPlayer, tracks: [MusicTrack], onClose: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: TagEditModel(player: player, tracks: tracks))
+        self.onClose = onClose
+    }
+
+    private static let examples = [
+        "{track} - {title}",
+        "{track} - {title} - {artist} - {album}",
+        "{track} - {artist} - {title}",
+        "{track} - {artist} - {title} - {album}",
+        "{artist} - {title}",
+        "{artist} - {album} - {track} - {title}",
+        "{album}/{track} - {title}",
+        "{artist}/{album}/{track} - {title}",
+        "{year} - {album}/{track} - {artist} - {title} - {skip}",
+    ]
+
+    private var parsed: NamePattern? { try? NamePattern(pattern) }
+
+    private var patternProblem: String? {
+        do {
+            _ = try NamePattern(pattern)
+            return nil
+        } catch let e as FixError {
+            return e.message
+        } catch {
+            return "That pattern can't be used."
+        }
+    }
+
+    private var matchCount: Int {
+        guard let p = parsed else { return 0 }
+        return model.tracks.filter { p.read($0.url, underscores: underscores) != nil }.count
+    }
+
+    private var canSave: Bool {
+        if page == 1 { return !model.loading && model.saving == nil && matchCount > 0 }
+        if page == 3 { return !model.loading && model.saving == nil && !fixRows.isEmpty }
+        return model.canSave
+    }
+
+    private var fixRows: [TagFixRow] { model.fixes(fix, in: fixField, find: findText, with: replaceText) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            heading
+            Picker("Page", selection: $page) {
+                Text("Tags").tag(0)
+                Text("From file name").tag(1)
+                Text("Fix text").tag(3)
+                Text(model.single ? "Other tags" : "Add a tag").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Group {
+                if model.loading {
+                    ProgressView("Reading tags\u{2026}").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if page == 1 {
+                    namePage
+                } else if page == 2 {
+                    otherPage
+                } else if page == 3 {
+                    fixPage
+                } else {
+                    tagsPage
+                }
+            }
+            .frame(height: 400)
+            notes
+            buttons
+        }
+        .padding(18)
+        .frame(width: 660)
+        .onAppear { model.load() }
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(model.single ? "Edit tags" : "Edit tags of \(model.tracks.count) songs").font(.headline)
+            Text(model.single ? (model.tracks.first?.url.lastPathComponent ?? "") : "Only the fields you change are saved.")
+                .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if !model.versions.isEmpty {
+                Text("Tag version: " + model.versions.joined(separator: "  \u{00B7}  "))
+                    .font(.footnote.weight(.medium)).lineLimit(2).textSelection(.enabled)
+            }
+        }
+    }
+
+    // MARK: Tags
+
+    private var tagsPage: some View {
+        HStack(alignment: .top, spacing: 14) {
+            coverColumn
+            ScrollView {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(model.fields) { field in fieldRow(field) }
+                }
+                .padding(.trailing, 10)
+            }
+        }
+    }
+
+    private var coverColumn: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                Color.secondary.opacity(0.15)
+                if let cover = model.cover {
+                    Image(nsImage: cover).resizable().scaledToFill()
+                } else if model.coversDiffer {
+                    Text("Different covers").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 130, height: 130)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            if let cover = model.cover, let rep = cover.representations.first, rep.pixelsWide > 0 {
+                Text("\(rep.pixelsWide) \u{00D7} \(rep.pixelsHigh)").font(.caption2).foregroundStyle(.secondary)
+            }
+            Button("Choose cover\u{2026}") { chooseCover() }.controlSize(.small)
+            Button("Remove cover") { model.removeCover() }.controlSize(.small)
+        }
+        .frame(width: 130)
+    }
+
+    private func fieldRow(_ field: TagField) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(field.rawValue)
+                .font(.callout)
+                .foregroundStyle(model.touched.contains(field) ? Color.accentColor : Color.secondary)
+                .frame(width: 88, alignment: .trailing)
+            if field == .track && !model.single {
+                Toggle("Number the songs 1 to \(model.tracks.count), in the order they are listed", isOn: $model.numberSongs)
+                    .font(.callout)
+                Spacer(minLength: 0)
+            } else {
+                TextField(model.isDifferent(field) ? "Different in each song" : "", text: model.binding(field),
+                          axis: field == .lyrics || field == .comment ? .vertical : .horizontal)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(field == .lyrics ? 1...8 : 1...3)
+                if model.isDifferent(field) {
+                    Button("Clear") { model.change(field, "") }
+                        .controlSize(.small)
+                        .help("Remove this tag from every song")
+                }
+            }
+        }
+    }
+
+    /// Reads a picture and makes it a sensible size for a tag: at most 1000 pixels on its long side.
     private func chooseCover() {
         let panel = NSOpenPanel()
         panel.title = "Choose a cover picture"
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url,
-              let data = try? Data(contentsOf: url), let image = NSImage(data: data) else { return }
-        // Keep it small: 500 pixels on the long side, as a JPEG.
-        let longest = max(image.size.width, image.size.height)
-        let scale = min(1, 500 / max(longest, 1))
-        let size = NSSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
-        let out = NSImage(size: size)
-        out.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
-        out.unlockFocus()
-        if let tiff = out.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-           let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) {
-            newArt = jpeg
-            clearArt = false
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1000,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else { return }
+        model.setCover(jpeg)
+    }
+
+    // MARK: From file name
+
+    private var namePage: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Describe how the file names are written. Each part in { } becomes a tag.").font(.callout)
+            HStack {
+                TextField("Pattern", text: $pattern).textFieldStyle(.roundedBorder).font(.body.monospaced())
+                Menu("Examples") {
+                    ForEach(Self.examples, id: \.self) { example in Button(example) { pattern = example } }
+                }
+                .fixedSize()
+            }
+            partButtons
+            HStack {
+                Toggle("Read _ as a space", isOn: $underscores)
+                Spacer()
+                Button("Clear pattern") { pattern = "" }.controlSize(.small)
+            }
+            if let problem = patternProblem {
+                Text(problem).font(.footnote).foregroundStyle(.orange)
+            } else {
+                Text("\(matchCount) of \(model.tracks.count) file name\(model.tracks.count == 1 ? "" : "s") fit. The rest are left alone.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Divider()
+            preview
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Edit tags").font(.headline)
-            HStack(alignment: .top, spacing: 14) {
-                VStack(spacing: 6) {
-                    ZStack {
-                        Color.secondary.opacity(0.15)
-                        if let cover = coverImage {
-                            Image(nsImage: cover).resizable().scaledToFill()
+    private var partButtons: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6)], alignment: .leading, spacing: 6) {
+            ForEach(["track", "title", "artist", "album", "album artist", "year", "disc", "genre", "composer", "skip"], id: \.self) { word in
+                Button { addPart(word) } label: { Text(word).frame(maxWidth: .infinity) }
+                    .controlSize(.small)
+                    .help(word == "skip" ? "A part of the name to ignore" : "Add {\(word)} to the pattern")
+            }
+        }
+    }
+
+    private func addPart(_ word: String) {
+        pattern += (pattern.hasSuffix("}") ? " - " : "") + "{\(word)}"
+    }
+
+    private var preview: some View {
+        let reader = parsed
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(model.tracks) { t in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(t.url.lastPathComponent).font(.callout).lineLimit(1).truncationMode(.middle)
+                        previewLine(reader?.read(t.url, underscores: underscores))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func previewLine(_ tags: [TagField: String]?) -> some View {
+        var line = "Doesn't fit the pattern"
+        if let tags = tags {
+            let parts = TagField.allCases.compactMap { field -> String? in tags[field].map { "\(field.rawValue): \($0)" } }
+            line = parts.joined(separator: "   ")
+        }
+        return Text(line).font(.footnote).lineLimit(2)
+            .foregroundStyle(tags == nil ? Color.orange : Color.secondary)
+    }
+
+    // MARK: Other tags
+
+    private var otherPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 7) {
+                addTagRow
+                if !model.single {
+                    Text("To see a song's other tags, open the editor for that song alone.").font(.footnote).foregroundStyle(.secondary)
+                } else if model.extras.isEmpty {
+                    Text("This file has no other tags.").foregroundStyle(.secondary)
+                } else {
+                    Text("Everything else in the file. Empty a field to remove that tag.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach($model.extras) { $item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(item.name).font(.callout).foregroundStyle(.secondary)
+                            .frame(width: 210, alignment: .trailing).lineLimit(2)
+                        if item.editable {
+                            TextField("", text: $item.value).textFieldStyle(.roundedBorder)
                         } else {
-                            Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.secondary)
+                            Text(item.value).font(.callout).textSelection(.enabled).lineLimit(3)
+                            Spacer(minLength: 0)
                         }
                     }
-                    .frame(width: 120, height: 120)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button("Choose cover\u{2026}") { chooseCover() }.controlSize(.small)
-                    Button("Remove cover") { newArt = nil; clearArt = true }.controlSize(.small)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("Title", text: $title).textFieldStyle(.roundedBorder)
-                    TextField("Artist", text: $artist).textFieldStyle(.roundedBorder)
-                    TextField("Album", text: $album).textFieldStyle(.roundedBorder)
                 }
             }
-            Text("These changes are kept inside Mizzle (and inside the vault if you keep playlists there). The song file itself is not changed.")
-                .font(.footnote).foregroundStyle(.secondary)
+            .padding(.trailing, 10)
+        }
+    }
+
+    /// Adds a tag with a name of your own, such as MOOD.
+    private var addTagRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("New tag's name", text: $newName).textFieldStyle(.roundedBorder).frame(width: 170)
+                TextField("What it says", text: $newValue).textFieldStyle(.roundedBorder)
+                Button("Add") {
+                    model.added.append(SongTags.NewTag(name: newName.trimmingCharacters(in: .whitespaces), value: newValue))
+                    newName = ""
+                    newValue = ""
+                }
+                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newValue.isEmpty
+                          || model.hasTag(named: newName.trimmingCharacters(in: .whitespaces)))
+            }
+            ForEach(model.added, id: \.name) { tag in
+                HStack {
+                    Text("New: \(tag.name) = \(tag.value)").font(.callout).foregroundStyle(Color.accentColor).lineLimit(1)
+                    Spacer()
+                    Button("Don't add") { model.added.removeAll { $0.name == tag.name } }.controlSize(.small)
+                }
+            }
+            Divider()
+        }
+    }
+
+    // MARK: Fix text
+
+    private var fixPage: some View {
+        let rows = fixRows
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("Use the file's tags") {
-                    player.revertTags(for: track.id)
-                    onClose()
+                Picker("Change", selection: $fix) {
+                    ForEach(TextFix.allCases) { f in Text(f.rawValue).tag(f) }
                 }
-                .disabled(!player.hasEdit(track))
-                Spacer()
-                Button("Cancel", action: onClose).keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    player.editTags(for: track.id, title: title, artist: artist, album: album,
-                                    artwork: newArt, clearArt: clearArt)
-                    onClose()
+                Picker("in", selection: $fixField) {
+                    ForEach([TagField.title, .artist, .album, .albumArtist, .genre, .composer, .comment]) { f in
+                        Text(f.rawValue).tag(Optional(f))
+                    }
+                    Text("Title, artist and album").tag(TagField?.none)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if fix == .replace {
+                HStack {
+                    TextField("Find", text: $findText).textFieldStyle(.roundedBorder)
+                    TextField("Replace with (empty removes it)", text: $replaceText).textFieldStyle(.roundedBorder)
+                }
+            }
+            Text(rows.isEmpty ? "Nothing would change." : "\(rows.count) change\(rows.count == 1 ? "" : "s"):")
+                .font(.footnote).foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(rows) { row in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(row.old).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                            Text(row.new.isEmpty ? "(empty)" : row.new).font(.callout).lineLimit(1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(18)
-        .frame(width: 440)
-        .onAppear {
-            title = track.title
-            artist = track.artist
-            album = track.album
+    }
+
+    // MARK: Bottom
+
+    @ViewBuilder
+    private var notes: some View {
+        let bad = model.unreadable + model.problems
+        if !bad.isEmpty {
+            ScrollView {
+                Text(bad.joined(separator: "\n")).font(.footnote).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }
+            .frame(maxHeight: 60)
         }
+        Text(noteText).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var noteText: String {
+        var text = "Saved into the song files themselves; the sound isn't changed. MP3s are saved with one ID3v2.3 tag. Tidy > Undo last tag save puts the old tags back."
+        let inside = model.keptInside
+        if inside == model.tracks.count {
+            text = "Mizzle can't write tags into this type of file, so the title, artist, album and cover are kept inside Mizzle."
+        } else if inside > 0 {
+            text += " \(inside) of these are another type of file; for those, only the title, artist, album and cover are kept, inside Mizzle."
+        }
+        return text
+    }
+
+    private var buttons: some View {
+        HStack {
+            if model.hasKeptEdits {
+                Button("Use the file's tags") {
+                    model.useFileTags()
+                    onClose()
+                }
+                .disabled(model.saving != nil)
+                .help("Forget the changes kept inside Mizzle for these songs")
+            }
+            Spacer()
+            if let n = model.saving {
+                ProgressView(value: Double(n), total: Double(max(1, model.tracks.count))).frame(width: 110)
+                Text("Saving \(n) of \(model.tracks.count)").font(.footnote).monospacedDigit()
+            }
+            Button("Cancel", action: onClose)
+                .keyboardShortcut(.cancelAction)
+                .disabled(model.saving != nil)
+            Button(saveTitle) {
+                model.save(pattern: page == 1 ? parsed : nil, underscores: underscores,
+                           fixes: page == 3 ? fixRows : [], done: onClose)
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canSave)
+        }
+    }
+
+    private var saveTitle: String {
+        if page == 1 { return "Fill in \(matchCount) song\(matchCount == 1 ? "" : "s")" }
+        if page == 3 { return "Make \(fixRows.count) change\(fixRows.count == 1 ? "" : "s")" }
+        return model.single ? "Save" : "Save \(model.tracks.count) songs"
     }
 }
 
@@ -4582,22 +5781,22 @@ struct MusicPlaylistView: View {
     @ObservedObject var player: MusicPlayer
     // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
     private let art = MusicArtworkCache.shared
-    @State private var memo = MusicViewMemo()
-    @State private var selection = Set<UUID>()
-    @State private var showClearAll = false
-    @State private var filter = ""
-    @State private var ascending = true
-    @State private var groupBy = 0
-    @State private var showNew = false
-    @State private var showRename = false
-    @State private var showDelete = false
-    @State private var showCopy = false
-    @State private var nameDraft = ""
-    @State private var browse: MusicBrowse = .all
-    @State private var editing: MusicTrack?
+    @ViewState private var memo = MusicViewMemo()
+    @ViewState private var selection = Set<UUID>()
+    @ViewState private var showClearAll = false
+    @ViewState private var filter = ""
+    @ViewState private var ascending = true
+    @ViewState private var groupBy = 0
+    @ViewState private var showNew = false
+    @ViewState private var showRename = false
+    @ViewState private var showDelete = false
+    @ViewState private var showCopy = false
+    @ViewState private var nameDraft = ""
+    @ViewState private var browse: MusicBrowse = .all
+    @ViewState private var editing: TagEditRequest?
     @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums
     @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist
-    @State private var openAlbum: String?
+    @ViewState private var openAlbum: String?
     @AppStorage("musicCoverSize") private var coverSize = 150.0       // how big the covers are in the album wall
 
     /// The songs after the Browse choice (artist, album or a smart list).
@@ -4607,6 +5806,7 @@ struct MusicPlaylistView: View {
         case .all: return all
         case .artist(let name): return all.filter { $0.artist == name }
         case .album(let name): return all.filter { $0.album == name }
+        case .genre(let name): return all.filter { $0.genre.caseInsensitiveCompare(name) == .orderedSame }
         case .mostPlayed:
             return Array(all.filter { $0.plays > 0 }.sorted { $0.plays > $1.plays }.prefix(100))
         case .neverPlayed: return all.filter { $0.plays == 0 }
@@ -4618,6 +5818,65 @@ struct MusicPlaylistView: View {
             let played = all.compactMap { t in player.lastPlayedDate(t).map { (t, $0) } }
             return Array(played.sorted { $0.1 > $1.1 }.prefix(100).map { $0.0 })
         }
+    }
+
+    private struct GenreCount: Identifiable {
+        let name: String
+        let songs: Int
+        var id: String { name }
+    }
+
+    /// Every genre used in this playlist, A to Z. "Punk" and "punk" count as one. Songs with none come last, under "".
+    private var genres: [GenreCount] {
+        memo.get("genres", key: "\(player.tracksRevision)") { computeGenres }
+    }
+
+    private var computeGenres: [GenreCount] {
+        var names: [String: String] = [:]
+        var counts: [String: Int] = [:]
+        for t in player.tracks {
+            let key = t.genre.lowercased()
+            if names[key] == nil { names[key] = t.genre }
+            counts[key, default: 0] += 1
+        }
+        let list = counts.map { GenreCount(name: names[$0.key] ?? $0.key, songs: $0.value) }
+        return list.sorted { a, b in
+            if a.name.isEmpty != b.name.isEmpty { return b.name.isEmpty }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Shows only the albums of one genre, in the album view. nil shows everything again.
+    private func showGenre(_ name: String?) {
+        browse = name.map { MusicBrowse.genre($0) } ?? .all
+        openAlbum = nil
+        selection = []
+        viewMode = 1
+    }
+
+    private var genreMenu: some View {
+        var chosen: String?
+        if case .genre(let name) = browse { chosen = name }
+        let label = chosen.map { $0.isEmpty ? "No genre" : $0 } ?? "Genre"
+        return Menu {
+            Button("All genres") { showGenre(nil) }
+            Divider()
+            ForEach(genres) { genre in
+                Button { showGenre(genre.name) } label: {
+                    let text = "\(genre.name.isEmpty ? "No genre" : genre.name) (\(genre.songs))"
+                    if chosen?.lowercased() == genre.name.lowercased() {
+                        Label(text, systemImage: "checkmark")
+                    } else {
+                        Text(text)
+                    }
+                }
+            }
+        } label: {
+            Label(label.count > 18 ? String(label.prefix(17)) + "\u{2026}" : label, systemImage: "guitars")
+        }
+        .fixedSize()
+        .disabled(player.tracks.isEmpty)
+        .help("Show only the albums of one genre")
     }
 
     private var artistNames: [String] {
@@ -4668,6 +5927,12 @@ struct MusicPlaylistView: View {
         player.playlists.first(where: { $0.id == player.activePlaylistID })?.name ?? "Playlist"
     }
 
+    /// Opens the tag editor for these songs, in the order they are listed.
+    private func editTags(_ ids: Set<UUID>) {
+        let songs = shown.filter { ids.contains($0.id) && !$0.missing && !$0.temporary }
+        if !songs.isEmpty { editing = TagEditRequest(tracks: songs) }
+    }
+
     private func targets(_ t: MusicTrack) -> Set<UUID> { selection.contains(t.id) ? selection : [t.id] }
 
     var body: some View {
@@ -4695,8 +5960,8 @@ struct MusicPlaylistView: View {
                 Divider()
                 footer
             }
-            .sheet(item: $editing) { t in
-                MusicTagEditor(player: player, track: t) { editing = nil }
+            .sheet(item: $editing) { request in
+                MusicTagEditor(player: player, tracks: request.tracks) { editing = nil }
             }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
                 var urls: [URL] = []
@@ -4762,6 +6027,7 @@ struct MusicPlaylistView: View {
                 Label("Browse", systemImage: "square.grid.2x2")
             }
             .fixedSize()
+            genreMenu
             Picker("View", selection: $viewMode) {
                 Image(systemName: "list.bullet").tag(0)
                 Image(systemName: "square.grid.2x2.fill").tag(1)
@@ -4860,6 +6126,9 @@ struct MusicPlaylistView: View {
                 Button("Shuffle the order") { player.shuffleOrder() }
                 Button("Remove duplicates") { player.removeDuplicates() }
                 Button("Remove missing files") { player.removeMissing() }
+                Button("Reload tags from files") { player.reloadTags() }
+                Button("Undo last tag save") { player.undoTagSave() }
+                    .disabled(player.undoableSave.isEmpty)
                 Divider()
                 Button("Save playlist file\u{2026}") { player.savePlaylistFile() }
                 Divider()
@@ -4874,6 +6143,7 @@ struct MusicPlaylistView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
+            Text("#").frame(width: 26, alignment: .trailing)
             Text("").frame(width: 24)
             Text("Title").frame(maxWidth: .infinity, alignment: .leading)
             Text("Artist").frame(width: 90, alignment: .leading)
@@ -4902,7 +6172,7 @@ struct MusicPlaylistView: View {
                 Button("Play") { player.play(t.id) }
                 Button("Play next") { player.playNext(targets(t)) }
                 Button("Add to queue") { player.enqueue(targets(t)) }
-                Button("Edit tags\u{2026}") { editing = t }
+                Button(targets(t).count > 1 ? "Edit tags of \(targets(t).count) songs\u{2026}" : "Edit tags\u{2026}") { editTags(targets(t)) }
                 Menu("Rate") {
                     ForEach(0...5, id: \.self) { n in
                         Button(n == 0 ? "No rating" : String(repeating: "\u{2605}", count: n)) {
@@ -5105,6 +6375,7 @@ extension MusicPlaylistView {
             Button("Play next") { player.playNext(ids) }
             Button("Add to queue") { player.enqueue(ids) }
             Button("Show songs") { openAlbum = album.id }
+            Button("Edit the album's tags\u{2026}") { editTags(ids) }
             Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(album.tracks.map(\.url)) }
         }
@@ -5126,6 +6397,7 @@ extension MusicPlaylistView {
                         Button { player.playList(album.tracks.map(\.id)) } label: { Label("Play", systemImage: "play.fill") }
                         Button { player.playList(album.tracks.map(\.id).shuffled()) } label: { Label("Shuffle", systemImage: "shuffle") }
                         Button("Add to queue") { player.enqueue(Set(album.tracks.map(\.id))) }
+                        Button("Edit tags\u{2026}") { editTags(Set(album.tracks.map(\.id))) }
                     }
                     .controlSize(.small)
                     .padding(.top, 2)
@@ -5379,11 +6651,49 @@ struct VerticalGainSlider: View {
     }
 }
 
+/// Switches midnight mode on and off. It is on the Player and Equalizer tabs.
+struct MusicMidnightButton: View {
+    @ObservedObject var player: MusicPlayer
+
+    var body: some View {
+        Toggle(isOn: $player.midnight) { Label("Midnight", systemImage: player.midnight ? "moon.stars.fill" : "moon.stars") }
+            .toggleStyle(.button)
+            .help("Midnight mode: evens out loud and quiet parts and holds back the deep bass, for listening late at night. Your own settings come back when you switch it off.")
+    }
+}
+
+/// The explanations of the sound controls, used by the pop-up help and the Help window.
+enum MusicSoundHelp {
+    static let effects: [(title: String, text: String)] = [
+        ("Midnight",
+         "For listening late. Loud moments are turned down and quiet ones up, so you can keep the volume low and still hear everything. Deep bass, the part that carries through walls, is held back, and voices come forward a little. The bass booster rests while it's on. It doesn't change your settings; they come back when you switch it off."),
+        ("Bass booster",
+         "Adds weight to the deepest notes: bass drum and bass guitar. Low, Medium and High add 3, 6 and 9 dB. It also trims the muddy area just above, and turns the rest down a little so the bass has room without distorting. Keep the volume sensible on headphones, as strong bass can be louder than it seems."),
+        ("Headphones",
+         "Speakers let both ears hear both sides. Headphones don't, so an instrument recorded hard to the left can feel stuck in one ear. This lets some of each side's lower sound reach the other ear. The slider sets how much: around 25% suits modern music, 50% is a good start, and higher suits old recordings with a wide split. Sounds in the middle, such as most singing, don't change. Leave it off for speakers."),
+    ]
+    static let more: [(title: String, text: String)] = [
+        ("Separate settings for each output",
+         "Remembers the Equalizer page for each speaker or headphone set, and swaps when the output changes. An output used for the first time starts with the settings you have then. Midnight mode stays as it is for all of them."),
+        ("Compressor",
+         "Evens out loud and quiet parts by an amount you choose. Midnight mode uses a strong setting of this."),
+        ("Limiter",
+         "Catches sudden peaks before they distort. It works by itself while the bass booster or midnight mode is on."),
+        ("Loudness",
+         "Adds some bass and treble back when the volume is low, because ears hear them less well then."),
+        ("Auto preamp",
+         "Turns the level down as you raise the sliders, so boosting doesn't cause distortion."),
+        ("Hearing: your EQ / flat",
+         "Switches the equalizer, tone controls and bass booster off and on so you can compare. The volume is matched, so you hear the change in tone."),
+    ]
+}
+
 struct MusicEqualizerView: View {
     @ObservedObject var player: MusicPlayer
-    @State private var showSave = false
-    @State private var presetDraft = ""
-    @State private var showDynamicsHelp = false
+    @ViewState private var showSave = false
+    @ViewState private var presetDraft = ""
+    @ViewState private var showDynamicsHelp = false
+    @ViewState private var showEffectsHelp = false
     @AppStorage("eqCurveDrag") private var curveDrag = false
 
     var body: some View {
@@ -5460,8 +6770,12 @@ struct MusicEqualizerView: View {
                     }
                 }
                 .help("Simple tone controls: bass lifts or cuts everything below about 100 Hz, treble everything above about 8 kHz. They work alongside the 24 bands.")
-                clipAndCompare
-                dynamicsControls
+                Group {
+                    bassAndHeadphones
+                    clipAndCompare
+                    dynamicsControls
+                    outputSettings
+                }
                 Toggle("Remember these settings for each album", isOn: $player.eqPerAlbum)
                     .help("When on, changing the equalizer while a song plays remembers it for that album, and it comes back whenever the album plays.")
                 Text("Drag a slider to change a band (\u{00B1}12 dB), or tick \u{201C}Drag the curve\u{201D} and drag on the curve itself. Double-click a slider to reset it. There are 24 bands from 32 Hz to 16 kHz; the lowest and highest are shelves. Settings saved with the earlier ten bands are spread across the new ones.")
@@ -5480,15 +6794,84 @@ struct MusicEqualizerView: View {
         }
     }
 
+    /// The pop-up help for midnight mode, the bass booster and headphone mode.
+    private var effectsHelp: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Midnight, bass booster & headphones").font(.headline)
+            ForEach(MusicSoundHelp.effects, id: \.title) { item in
+                dynamicsHelpRow(item.title, item.text)
+            }
+            Text("There is more in Help > Mizzle Audio Help, on the Sound page.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 400)
+    }
+
+    /// The bass booster and headphone mode.
+    private var bassAndHeadphones: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                MusicMidnightButton(player: player)
+                Text(player.midnight ? "Quiet parts up, loud parts and deep bass down" : "For listening late without waking anyone")
+                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Button { showEffectsHelp = true } label: { Image(systemName: "questionmark.circle") }
+                    .buttonStyle(.plain)
+                    .help("What do these do?")
+                    .popover(isPresented: $showEffectsHelp, arrowEdge: .trailing) { effectsHelp }
+            }
+            HStack {
+                Text("Bass booster").frame(width: 110, alignment: .leading)
+                Picker("Bass booster", selection: $player.bassLevel) {
+                    ForEach(BassLevel.allCases) { level in Text(level.name).tag(level) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(player.midnight)
+            }
+            .help("Lifts the deep bass and trims the muddy part above it. The overall level comes down a little to make room, and the limiter works while this is on.")
+            HStack {
+                Toggle("Headphones", isOn: $player.headphoneMode).frame(width: 110, alignment: .leading)
+                Slider(value: $player.headphoneAmount, in: 0...1).disabled(!player.headphoneMode)
+                Text("\(Int(player.headphoneAmount * 100))%").font(.caption.monospacedDigit()).frame(width: 44, alignment: .trailing)
+            }
+            .disabled(player.mono)
+            .help("Headphone mode: lets a little of each side reach the other ear, as it does with speakers. It makes old recordings with instruments hard to one side easier to listen to. Leave it off for speakers.")
+            if player.headphonesUnavailable {
+                Text("Headphone mode can't be used on this Mac: the test tone didn't come through. Your music isn't affected.")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if player.mono {
+                Text("Headphone mode does nothing while Mono is on (Options tab).")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// Separate settings for each speaker or headphone set.
+    private var outputSettings: some View {
+        HStack {
+            Toggle("Separate settings for each output", isOn: $player.perOutput)
+                .help("Remembers everything on this page for each speaker or headphone set, and swaps when the output changes.")
+            Spacer()
+            if !player.activeOutputName.isEmpty {
+                Text("Now: " + player.activeOutputName).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
     /// Clipping-risk light, auto preamp and the flat/EQ compare switch.
     private var clipAndCompare: some View {
         let peak = player.peakBoost
         let risky = peak > 0.5
-        let colour: Color = !risky ? .green : (player.limiterOn ? .yellow : (peak > 3 ? .red : .orange))
+        let colour: Color = !risky ? .green : (player.limiterActive ? .yellow : (peak > 3 ? .red : .orange))
         return HStack(spacing: 10) {
             Circle().fill(colour).frame(width: 11, height: 11)
             Text(!risky ? "No clipping risk"
-                 : (player.limiterOn ? String(format: "Boosted %.1f dB, limiter is catching peaks", peak)
+                 : (player.limiterActive ? String(format: "Boosted %.1f dB, limiter is catching peaks", peak)
                                      : String(format: "Clipping risk: boosted %.1f dB", peak)))
                 .font(.callout)
             Toggle("Auto preamp", isOn: $player.autoPreampOn)
@@ -5499,7 +6882,7 @@ struct MusicEqualizerView: View {
                 Text(player.compareFlat ? "Hearing: flat" : "Hearing: your EQ")
             }
             .toggleStyle(.button)
-            .disabled(!player.eqEnabled && player.bassBoost == 0 && player.trebleBoost == 0)
+            .disabled(!player.eqEnabled && player.bassBoost == 0 && player.trebleBoost == 0 && player.bassLevel == .off)
             .help("Switch between your equalizer and flat sound. The volume is matched so you hear the tone difference, not just louder or quieter.")
         }
     }
@@ -5523,6 +6906,9 @@ struct MusicEqualizerView: View {
             .help("Evens out quiet and loud parts, which suits late-night listening. A higher amount squeezes the sound more.")
             HStack {
                 Toggle("Limiter", isOn: $player.limiterOn)
+                if player.limiterActive && !player.limiterOn {
+                    Text(player.midnight ? "Working now, for midnight mode" : "Working now, for the bass booster").font(.footnote).foregroundStyle(.secondary)
+                }
                 Spacer()
             }
             .help("Stops loud peaks clipping after boosts.")
@@ -5622,7 +7008,7 @@ struct MusicOptionsView: View {
     @AppStorage("showMenuBarIcon") private var menuBarIcon = true
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
-    @State private var confirmClearHistory = false
+    @ViewState private var confirmClearHistory = false
 
     var body: some View {
         Form {
@@ -5731,7 +7117,7 @@ struct MiniPlayerView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("miniOnTop") private var onTop = true
     @AppStorage("miniShowPlaylist") private var showPlaylist = true
-    @State private var hovering = false      // the pointer is over the picture: show the close button
+    @ViewState private var hovering = false      // the pointer is over the picture: show the close button
     static let side: CGFloat = 300
 
     private struct UpcomingRow: Identifiable {
@@ -5763,6 +7149,10 @@ struct MiniPlayerView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(now ? tint : Color.secondary)
                 .frame(width: 14)
+            Text(r.track.number > 0 && !player.privacyMasked ? "\(r.track.number)" : "")
+                .font(.caption.monospacedDigit()).lineLimit(1)
+                .foregroundStyle(now ? tint : Color.secondary)
+                .frame(width: 22, alignment: .trailing)
             VStack(alignment: .leading, spacing: 0) {
                 Text(player.privacyMasked && now ? "Playing" : r.track.title).font(.callout).lineLimit(1).truncationMode(.tail)
                 if !r.track.artist.isEmpty && !player.privacyMasked {
@@ -5989,15 +7379,16 @@ struct MusicAboutView: View {
             Picker("Page", selection: $tab) {
                 Text("About").tag(0)
                 Text("Shortcuts").tag(1)
+                Text("Sound").tag(2)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 260)
+            .frame(width: 340)
             .padding(.top, 12)
             Divider().padding(.top, 10)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if tab == 0 { about } else { shortcuts }
+                    if tab == 0 { about } else if tab == 2 { soundHelp } else { shortcuts }
                 }
                 .padding(22)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -6022,8 +7413,14 @@ struct MusicAboutView: View {
             section("Playing", [
                 "Playlists, a play queue, shuffle and repeat. Plays MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF.",
                 "Star ratings, play counts, album art, lyrics, and watched folders that keep the library up to date.",
+                "Track numbers in the list and the mini player, sorting by track number, and a Genre button that shows one genre's albums.",
                 "A mini player with no title bar: drag it by the top strip, and a close button appears when you point at it. It can stay on top and shows the songs coming up.",
                 "Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.",
+            ])
+            section("Tags", [
+                "Edit tags shows and changes the tags in MP3 and M4A files, for one song, a selection or a whole album, and shows the tag version.",
+                "Fill in tags from file names with a pattern you choose, fix text in bulk, and undo the last save.",
+                "Songs changed by another tag editor are read again by themselves; Tidy > Reload tags from files does it at once.",
             ])
             section("Big libraries", [
                 "Built for large collections, tested with 45,000+ songs and 3,000+ albums.",
@@ -6033,7 +7430,9 @@ struct MusicAboutView: View {
             ])
             section("Sound", [
                 "A 24-band graphic equalizer with presets, bass and treble, and an auto-preamp that stops clipping.",
+                "A bass booster, a headphone mode for old recordings with a wide split, and Midnight mode for late listening. The Sound page explains them.",
                 "A compressor, a limiter, loudness compensation and levelling, with an A/B compare switch.",
+                "Separate sound settings for each speaker or headphone set, if you want them.",
                 "A live visualiser with spectrum bars and waveform.",
             ])
             section("Menu bar", [
@@ -6041,7 +7440,7 @@ struct MusicAboutView: View {
                 "Music keeps playing after the window is closed.",
             ])
             section("Your files", [
-                "Your music files are never moved or changed. Playlists and song details are kept in Library/Application Support/Mizzle Music; album covers in Library/Caches/Mizzle Album Covers.",
+                "Your music files are never moved, and only Edit tags changes them: it saves tags into MP3 and M4A files. The sound is never changed. Playlists and song details are kept in Library/Application Support/Mizzle Music; album covers in Library/Caches/Mizzle Album Covers.",
             ])
             VStack(alignment: .leading, spacing: 6) {
                 Link("Mizzle Audio on GitHub", destination: URL(string: "https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio")!)
@@ -6059,6 +7458,27 @@ struct MusicAboutView: View {
                     Text("\u{2022}").foregroundStyle(.secondary)
                     Text(line).fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
+
+    // MARK: Sound
+
+    private var soundHelp: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("These are on the Equalizer tab. Midnight is on the Player tab too.")
+                .font(.callout).foregroundStyle(.secondary)
+            soundRows(MusicSoundHelp.effects)
+            Divider()
+            soundRows(MusicSoundHelp.more)
+        }
+    }
+
+    private func soundRows(_ items: [(title: String, text: String)]) -> some View {
+        ForEach(items, id: \.title) { item in
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title).font(.headline)
+                Text(item.text).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -6218,5 +7638,1469 @@ struct PhotoViewerKeys: NSViewRepresentable {
 
     func updateNSView(_ v: KeyView, context: Context) {
         v.onLeft = onLeft; v.onRight = onRight; v.onEscape = onEscape; v.onChar = onChar
+    }
+}
+
+// MARK: - Reading and writing song tags
+
+/// The tag fields the editor shows by name.
+enum TagField: String, CaseIterable, Identifiable {
+    case title = "Title"
+    case artist = "Artist"
+    case album = "Album"
+    case albumArtist = "Album artist"
+    case track = "Track"
+    case disc = "Disc"
+    case year = "Year"
+    case genre = "Genre"
+    case composer = "Composer"
+    case comment = "Comment"
+    case grouping = "Grouping"
+    case bpm = "BPM"
+    case publisher = "Publisher"
+    case copyright = "Copyright"
+    case conductor = "Conductor"
+    case isrc = "ISRC"
+    case lyrics = "Lyrics"
+    var id: String { rawValue }
+
+    /// The frame that holds it in an MP3.
+    var id3: String {
+        switch self {
+        case .title: return "TIT2"
+        case .artist: return "TPE1"
+        case .album: return "TALB"
+        case .albumArtist: return "TPE2"
+        case .track: return "TRCK"
+        case .disc: return "TPOS"
+        case .year: return "TYER"
+        case .genre: return "TCON"
+        case .composer: return "TCOM"
+        case .comment: return "COMM"
+        case .grouping: return "TIT1"
+        case .bpm: return "TBPM"
+        case .publisher: return "TPUB"
+        case .copyright: return "TCOP"
+        case .conductor: return "TPE3"
+        case .isrc: return "TSRC"
+        case .lyrics: return "USLT"
+        }
+    }
+
+    /// The item that holds it in an M4A; nil when M4A has no place for it.
+    var mp4: String? {
+        switch self {
+        case .title: return "\u{A9}nam"
+        case .artist: return "\u{A9}ART"
+        case .album: return "\u{A9}alb"
+        case .albumArtist: return "aART"
+        case .track: return "trkn"
+        case .disc: return "disk"
+        case .year: return "\u{A9}day"
+        case .genre: return "\u{A9}gen"
+        case .composer: return "\u{A9}wrt"
+        case .comment: return "\u{A9}cmt"
+        case .grouping: return "\u{A9}grp"
+        case .bpm: return "tmpo"
+        case .copyright: return "cprt"
+        case .lyrics: return "\u{A9}lyr"
+        case .publisher, .conductor, .isrc: return nil
+        }
+    }
+}
+
+/// Any other tag found in a file, for the "Other tags" page.
+struct ExtraTag: Identifiable, Equatable {
+    var key: String
+    var name: String
+    var value: String
+    var editable: Bool
+    var id: String { key }
+}
+
+/// Reads and writes the tags inside MP3 and M4A files. The sound itself is never changed.
+enum SongTags {
+    struct Info {
+        var format = ""
+        var version = ""
+        var fields: [TagField: String] = [:]
+        var extras: [ExtraTag] = []
+        var cover: Data?
+        var writable = false
+    }
+
+    /// A tag with a name of your own.
+    struct NewTag: Equatable {
+        var name: String
+        var value: String
+    }
+
+    /// Every tag a file had.
+    enum Snapshot {
+        case id3([ID3.Frame])
+        case mp4([MP4.Item])
+    }
+
+    enum CoverChange {
+        case keep
+        case set(Data)
+        case remove
+    }
+
+    /// What to change in one file. An empty text removes that tag.
+    struct Changes {
+        var fields: [TagField: String] = [:]
+        var extras: [String: String] = [:]
+        var added: [NewTag] = []
+        var cover = CoverChange.keep
+        var restore: Snapshot?       // for undo: puts back exactly these tags, and nothing else
+        var isEmpty: Bool {
+            if restore != nil { return false }
+            if case .keep = cover { return fields.isEmpty && extras.isEmpty && added.isEmpty }
+            return false
+        }
+    }
+
+    static func canWrite(_ url: URL) -> Bool {
+        ["mp3", "m4a", "m4b"].contains(url.pathExtension.lowercased())
+    }
+
+    static func read(_ url: URL) throws -> Info {
+        let bytes = Bytes(try Data(contentsOf: url))
+        return try url.pathExtension.lowercased() == "mp3" ? ID3.info(bytes) : MP4.info(bytes)
+    }
+
+    /// Writes the changes into the file, and returns the changes that would undo them.
+    /// A new copy is written and checked first; only then does it take the old file's place.
+    @discardableResult
+    static func write(_ url: URL, _ changes: Changes, keepOld: Bool = true) throws -> Changes {
+        let fm = FileManager.default
+        guard fm.isWritableFile(atPath: url.path) else { throw FixError("the file is locked or read-only") }
+        let old = Bytes(try Data(contentsOf: url))
+        let isMP3 = url.pathExtension.lowercased() == "mp3"
+        let new = try isMP3 ? ID3.rewrite(old, changes) : MP4.rewrite(old, changes)
+
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".mizzle-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: temp) }
+        try Data(new).write(to: temp)
+        let check = Bytes(try Data(contentsOf: temp))
+        let sound = try isMP3 ? ID3.sameSound(old, check) : MP4.sameSound(old, check)
+        guard sound else { throw FixError("the new copy failed its check, so nothing was changed") }
+        _ = try fm.replaceItemAt(url, withItemAt: temp)
+
+        var undo = Changes()
+        if keepOld && isMP3 {
+            let frames = try ID3.openFile(old).frames
+            undo.restore = .id3(frames)
+        } else if keepOld {
+            let items = try MP4.openFile(old).items
+            undo.restore = .mp4(items)
+        }
+        return undo
+    }
+
+    /// Gives repeated tags keys of their own: "COMM", "COMM#2" and so on.
+    static func uniqueKey(_ key: String, _ seen: inout [String: Int]) -> String {
+        let n = (seen[key] ?? 0) + 1
+        seen[key] = n
+        return n == 1 ? key : "\(key)#\(n)"
+    }
+
+    static let genres = ["Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal",
+        "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska",
+        "Death Metal", "Pranks", "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance",
+        "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "Alternative Rock", "Bass",
+        "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic", "Darkwave",
+        "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta",
+        "Top 40", "Christian Rap", "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave",
+        "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll",
+        "Hard Rock"]
+
+    /// "(17)" or "17" as "Rock". Anything else is left as it is.
+    static func genreName(_ text: String) -> String {
+        let digits = text.trimmingCharacters(in: CharacterSet(charactersIn: "() "))
+        if let n = Int(digits), genres.indices.contains(n) { return genres[n] }
+        return text
+    }
+}
+
+struct FixError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+typealias Bytes = [UInt8]
+
+/// MP3 tags. Reads ID3v2.2, 2.3 and 2.4, ID3v1, APEv2 and Lyrics3, and writes one ID3v2.3 tag, which nearly every player reads.
+enum ID3 {
+    struct Frame {
+        var id: String
+        var body: Bytes
+    }
+
+    // Numbers and text
+
+    static func be32(_ b: Bytes, _ i: Int) -> Int {
+        var n = 0
+        for k in 0..<4 { n = n * 256 + Int(b[i + k]) }
+        return n
+    }
+
+    static func le32(_ b: Bytes, _ i: Int) -> Int {
+        var n = 0
+        for k in 0..<4 { n = n * 256 + Int(b[i + 3 - k]) }
+        return n
+    }
+
+    static func syncsafe(_ b: Bytes, _ i: Int) -> Int {
+        var n = 0
+        for k in 0..<4 { n = n * 128 + Int(b[i + k] & 0x7F) }
+        return n
+    }
+
+    static func matches(_ b: Bytes, _ offset: Int, _ text: String) -> Bool {
+        let t = Bytes(text.utf8)
+        if offset < 0 || offset + t.count > b.count { return false }
+        for i in 0..<t.count where b[offset + i] != t[i] { return false }
+        return true
+    }
+
+    static func latin1(_ b: Bytes) -> String {
+        var s = ""
+        for x in b { s.unicodeScalars.append(Unicode.Scalar(x)) }
+        return s
+    }
+
+    // ID3 text encodings: 0 Latin-1, 1 UTF-16 with BOM, 2 UTF-16BE, 3 UTF-8.
+    static func decodeText(_ b: Bytes, _ encoding: UInt8) -> String {
+        if encoding == 0 { return latin1(b) }
+        if encoding == 3 { return String(bytes: b, encoding: .utf8) ?? latin1(b) }
+        var bigEndian = (encoding == 2)
+        var i = 0
+        if b.count >= 2 {
+            if b[0] == 0xFE && b[1] == 0xFF { bigEndian = true; i = 2 }
+            if b[0] == 0xFF && b[1] == 0xFE { bigEndian = false; i = 2 }
+        }
+        var units: [UInt16] = []
+        while i + 1 < b.count {
+            let first = UInt16(b[i])
+            let second = UInt16(b[i + 1])
+            units.append(bigEndian ? (first << 8) | second : (second << 8) | first)
+            i += 2
+        }
+        return String(decoding: units, as: UTF16.self)
+    }
+
+    // ID3v2.3 only allows encodings 0 and 1. Use the simplest one that fits.
+    static func bestEncoding(_ strings: [String]) -> UInt8 {
+        for s in strings {
+            for u in s.unicodeScalars where u.value > 0xFF { return 1 }
+        }
+        return 0
+    }
+
+    static func encodeText(_ s: String, _ encoding: UInt8, end: Bool) -> Bytes {
+        var out = Bytes()
+        if encoding == 0 {
+            for u in s.unicodeScalars { out.append(UInt8(truncatingIfNeeded: u.value)) }
+            if end { out.append(0) }
+        } else {
+            out += [0xFF, 0xFE]
+            for u in s.utf16 {
+                out.append(UInt8(truncatingIfNeeded: u))
+                out.append(UInt8(truncatingIfNeeded: u >> 8))
+            }
+            if end { out += [0, 0] }
+        }
+        return out
+    }
+
+    // Reads a zero-terminated string and moves `pos` past the terminator.
+    static func readString(_ b: Bytes, _ pos: inout Int, _ encoding: UInt8) -> String {
+        let start = pos
+        if encoding == 1 || encoding == 2 {
+            while pos + 1 < b.count {
+                if b[pos] == 0 && b[pos + 1] == 0 {
+                    let s = decodeText(Bytes(b[start..<pos]), encoding)
+                    pos += 2
+                    return s
+                }
+                pos += 2
+            }
+        } else {
+            while pos < b.count {
+                if b[pos] == 0 {
+                    let s = decodeText(Bytes(b[start..<pos]), encoding)
+                    pos += 1
+                    return s
+                }
+                pos += 1
+            }
+        }
+        pos = b.count
+        return decodeText(Bytes(b[start..<b.count]), encoding)
+    }
+
+    static func readAllStrings(_ body: Bytes) -> [String] {
+        guard let encoding = body.first, encoding <= 3 else { return [] }
+        var pos = 1
+        var out: [String] = []
+        while pos < body.count { out.append(readString(body, &pos, encoding)) }
+        while let last = out.last, last.isEmpty { out.removeLast() }
+        return out
+    }
+
+    static func textFrame(_ id: String, _ text: String) -> Frame {
+        let e = bestEncoding([text])
+        return Frame(id: id, body: [e] + encodeText(text, e, end: false))
+    }
+
+    static func customFrame(_ name: String, _ text: String) -> Frame {
+        let e = bestEncoding([name, text])
+        let body: Bytes = [e] + encodeText(name, e, end: true) + encodeText(text, e, end: false)
+        return Frame(id: "TXXX", body: body)
+    }
+
+    static func languageFrame(_ id: String, _ text: String) -> Frame {
+        let e = bestEncoding([text])
+        var body: Bytes = [e]
+        body += Bytes("eng".utf8)
+        body += encodeText("", e, end: true)
+        body += encodeText(text, e, end: false)
+        return Frame(id: id, body: body)
+    }
+
+    // Converting frames to ID3v2.3
+
+    static func convert(_ frame: Frame, version: Int) throws -> Frame {
+        let b = frame.body
+        let id = frame.id
+        guard let enc = b.first else { return frame }
+
+        // Chapters contain frames of their own.
+        if version == 4 && (id == "CHAP" || id == "CTOC") {
+            var pos = 0
+            _ = readString(b, &pos, 0)
+            if id == "CHAP" {
+                pos += 16
+            } else {
+                guard pos + 1 < b.count else { throw FixError("damaged chapter data") }
+                let count = Int(b[pos + 1])
+                pos += 2
+                for _ in 0..<count { _ = readString(b, &pos, 0) }
+            }
+            guard pos <= b.count else { throw FixError("damaged chapter data") }
+            let inner = try parseFrames(Bytes(b[pos..<b.count]), version: 4, unsync: false)
+            return Frame(id: id, body: Bytes(b[0..<pos]) + serialise(downgrade(inner)))
+        }
+
+        let isText = id.hasPrefix("T") && id != "TXXX"
+        if isText || id == "IPLS" {
+            if enc > 3 { return frame }
+            if enc < 2 && version != 4 { return frame }
+            let strings = readAllStrings(b)
+            if id == "IPLS" || id == "TIPL" || id == "TMCL" {
+                let e = bestEncoding(strings)
+                var body: Bytes = [e]
+                for s in strings { body += encodeText(s, e, end: true) }
+                return Frame(id: id, body: body)
+            }
+            // ID3v2.3 has no multiple values; "/" is its separator.
+            return textFrame(id, strings.joined(separator: "/"))
+        }
+
+        let withText: Set<String> = ["TXXX", "WXXX", "COMM", "USLT", "APIC", "GEOB", "USER", "SYLT"]
+        if enc < 2 || enc > 3 || !withText.contains(id) { return frame }
+
+        var pos = 1
+        func take(_ n: Int) throws -> Bytes {
+            guard pos + n <= b.count else { throw FixError("damaged \(id) frame") }
+            let part = Bytes(b[pos..<(pos + n)])
+            pos += n
+            return part
+        }
+
+        switch id {
+        case "TXXX":
+            let name = readString(b, &pos, enc)
+            var values: [String] = []
+            while pos < b.count { values.append(readString(b, &pos, enc)) }
+            while let last = values.last, last.isEmpty { values.removeLast() }
+            return customFrame(name, values.joined(separator: "/"))
+
+        case "WXXX":
+            let name = readString(b, &pos, enc)
+            let e = bestEncoding([name])
+            return Frame(id: id, body: [e] + encodeText(name, e, end: true) + Bytes(b[pos..<b.count]))
+
+        case "COMM", "USLT":
+            let lang = try take(3)
+            let name = readString(b, &pos, enc)
+            let text = readString(b, &pos, enc)
+            let e = bestEncoding([name, text])
+            var body: Bytes = [e] + lang
+            body += encodeText(name, e, end: true)
+            body += encodeText(text, e, end: false)
+            return Frame(id: id, body: body)
+
+        case "USER":
+            let lang = try take(3)
+            let text = readString(b, &pos, enc)
+            let e = bestEncoding([text])
+            return Frame(id: id, body: [e] + lang + encodeText(text, e, end: false))
+
+        case "APIC":
+            let mime = readString(b, &pos, 0)
+            let kind = try take(1)
+            let name = readString(b, &pos, enc)
+            let e = bestEncoding([name])
+            var body: Bytes = [e] + encodeText(mime, 0, end: true)
+            body += kind
+            body += encodeText(name, e, end: true)
+            body += b[pos..<b.count]
+            return Frame(id: id, body: body)
+
+        case "GEOB":
+            let mime = readString(b, &pos, 0)
+            let file = readString(b, &pos, enc)
+            let name = readString(b, &pos, enc)
+            let e = bestEncoding([file, name])
+            var body: Bytes = [e] + encodeText(mime, 0, end: true)
+            body += encodeText(file, e, end: true)
+            body += encodeText(name, e, end: true)
+            body += b[pos..<b.count]
+            return Frame(id: id, body: body)
+
+        default: // SYLT: text and 4-byte time pairs
+            let head = try take(5)
+            let name = readString(b, &pos, enc)
+            var lines: [(String, Bytes)] = []
+            while pos < b.count {
+                let line = readString(b, &pos, enc)
+                let time = try take(4)
+                lines.append((line, time))
+            }
+            var strings: [String] = [name]
+            for line in lines { strings.append(line.0) }
+            let e = bestEncoding(strings)
+            var body: Bytes = [e] + head + encodeText(name, e, end: true)
+            for line in lines { body += encodeText(line.0, e, end: true) + line.1 }
+            return Frame(id: id, body: body)
+        }
+    }
+
+    // Replaces the frames that only exist in ID3v2.4.
+    static func downgrade(_ frames: [Frame]) -> [Frame] {
+        var out: [Frame] = []
+        var people: [String] = []
+        let ids = Set(frames.map { $0.id })
+
+        func digits(_ c: [Character], _ from: Int, _ n: Int) -> String? {
+            guard from + n <= c.count else { return nil }
+            let part = c[from..<(from + n)]
+            for ch in part where !("0"..."9").contains(ch) { return nil }
+            return String(part)
+        }
+
+        for f in frames {
+            switch f.id {
+            case "TDRC": // 2003-04-05T12:30
+                let c = Array(readAllStrings(f.body).first ?? "")
+                if let year = digits(c, 0, 4), !ids.contains("TYER") {
+                    out.append(textFrame("TYER", year))
+                }
+                if let month = digits(c, 5, 2), let day = digits(c, 8, 2), !ids.contains("TDAT") {
+                    out.append(textFrame("TDAT", day + month))
+                }
+                if let hour = digits(c, 11, 2), let minute = digits(c, 14, 2), !ids.contains("TIME") {
+                    out.append(textFrame("TIME", hour + minute))
+                }
+            case "TDOR":
+                let c = Array(readAllStrings(f.body).first ?? "")
+                if let year = digits(c, 0, 4), !ids.contains("TORY") {
+                    out.append(textFrame("TORY", year))
+                }
+            case "TIPL", "TMCL":
+                var s = readAllStrings(f.body)
+                if s.count % 2 == 1 { s.append("") }
+                people += s
+            case "ASPI", "SEEK", "SIGN":
+                break // describe the old file layout, so they no longer apply
+            default:
+                out.append(f)
+            }
+        }
+        if !people.isEmpty && !ids.contains("IPLS") {
+            let e = bestEncoding(people)
+            var body: Bytes = [e]
+            for s in people { body += encodeText(s, e, end: true) }
+            out.append(Frame(id: "IPLS", body: body))
+        }
+        return out
+    }
+
+    static func serialise(_ frames: [Frame]) -> Bytes {
+        var out = Bytes()
+        for f in frames where !f.body.isEmpty {
+            let n = f.body.count
+            out += Bytes(f.id.utf8)
+            for shift in [24, 16, 8, 0] { out.append(UInt8((n >> shift) & 0xFF)) }
+            out += [0, 0]
+            out += f.body
+        }
+        return out
+    }
+
+    // Reading ID3v2
+
+    static let oldNames: [String: String] = [
+        "TT1": "TIT1", "TT2": "TIT2", "TT3": "TIT3", "TP1": "TPE1", "TP2": "TPE2", "TP3": "TPE3",
+        "TP4": "TPE4", "TCM": "TCOM", "TXT": "TEXT", "TLA": "TLAN", "TCO": "TCON", "TAL": "TALB",
+        "TPA": "TPOS", "TRK": "TRCK", "TRC": "TSRC", "TYE": "TYER", "TDA": "TDAT", "TIM": "TIME",
+        "TRD": "TRDA", "TMT": "TMED", "TFT": "TFLT", "TBP": "TBPM", "TCR": "TCOP", "TPB": "TPUB",
+        "TEN": "TENC", "TSS": "TSSE", "TOF": "TOFN", "TLE": "TLEN", "TSI": "TSIZ", "TDY": "TDLY",
+        "TKE": "TKEY", "TOT": "TOAL", "TOA": "TOPE", "TOL": "TOLY", "TOR": "TORY", "TXX": "TXXX",
+        "TCP": "TCMP", "TS2": "TSO2", "TSA": "TSOA", "TSC": "TSOC", "TSP": "TSOP", "TST": "TSOT",
+        "WAF": "WOAF", "WAR": "WOAR", "WAS": "WOAS", "WCM": "WCOM", "WCP": "WCOP", "WPB": "WPUB",
+        "WXX": "WXXX", "IPL": "IPLS", "MCI": "MCDI", "ETC": "ETCO", "ULT": "USLT", "SLT": "SYLT",
+        "COM": "COMM", "GEO": "GEOB", "CNT": "PCNT", "POP": "POPM", "UFI": "UFID", "PIC": "APIC",
+        "GP1": "GRP1", "MVN": "MVNM", "MVI": "MVIN",
+    ]
+
+    static func validID(_ b: Bytes, _ pos: Int, _ length: Int) -> Bool {
+        guard pos + length <= b.count else { return false }
+        for i in pos..<(pos + length) {
+            let c = b[i]
+            let ok = (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            if !ok { return false }
+        }
+        return true
+    }
+
+    static func removeUnsync(_ b: Bytes) -> Bytes {
+        var out = Bytes()
+        out.reserveCapacity(b.count)
+        var i = 0
+        while i < b.count {
+            out.append(b[i])
+            if b[i] == 0xFF && i + 1 < b.count && b[i + 1] == 0 { i += 1 }
+            i += 1
+        }
+        return out
+    }
+
+    static func parseFrames(_ d: Bytes, version: Int, unsync: Bool) throws -> [Frame] {
+        var frames: [Frame] = []
+        var pos = 0
+        let idLength = version == 2 ? 3 : 4
+        let headLength = version == 2 ? 6 : 10
+
+        while pos + headLength <= d.count && d[pos] != 0 {
+            guard validID(d, pos, idLength) else { throw FixError("damaged ID3 tag") }
+            var id = latin1(Bytes(d[pos..<(pos + idLength)]))
+            var size: Int
+            if version == 2 {
+                size = 0
+                for k in 3..<6 { size = size * 256 + Int(d[pos + k]) }
+            } else if version == 3 {
+                size = be32(d, pos + 4)
+            } else {
+                // Old iTunes versions wrote these sizes the ID3v2.3 way.
+                size = syncsafe(d, pos + 4)
+                let plain = be32(d, pos + 4)
+                if plain != size {
+                    let start = pos + headLength
+                    func lands(_ n: Int) -> Bool {
+                        let next = start + n
+                        if next > d.count { return false }
+                        return next + 4 > d.count || d[next] == 0 || validID(d, next, 4)
+                    }
+                    let highBit = d[(pos + 4)..<(pos + 8)].contains { $0 > 127 }
+                    if (highBit || !lands(size)) && lands(plain) { size = plain }
+                }
+            }
+            let bodyStart = pos + headLength
+            guard bodyStart + size <= d.count else { throw FixError("damaged ID3 tag") }
+            var body = Bytes(d[bodyStart..<(bodyStart + size)])
+
+            if version >= 3 {
+                let flags = d[pos + 9]
+                let locked: UInt8 = version == 3 ? 0xC0 : 0x0C
+                if flags & locked != 0 { throw FixError("uses compressed or encrypted tags") }
+                let grouping: UInt8 = version == 3 ? 0x20 : 0x40
+                if flags & grouping != 0 && !body.isEmpty { body.removeFirst() }
+                if version == 4 {
+                    if flags & 0x01 != 0 && body.count >= 4 { body.removeFirst(4) }
+                    if unsync || flags & 0x02 != 0 { body = removeUnsync(body) }
+                }
+            }
+
+            if version == 2 {
+                if id == "PIC" && body.count > 5 {
+                    let format = latin1(Bytes(body[1..<4])).uppercased()
+                    let mime = format == "PNG" ? "image/png" : "image/jpeg"
+                    var picture: Bytes = [body[0]]
+                    picture += Bytes(mime.utf8)
+                    picture.append(0)
+                    picture += body[4..<body.count]
+                    body = picture
+                }
+                guard let newName = oldNames[id] else {
+                    pos = bodyStart + size
+                    continue
+                }
+                id = newName
+            }
+            if !body.isEmpty { frames.append(Frame(id: id, body: body)) }
+            pos = bodyStart + size
+        }
+        return frames
+    }
+
+    struct ID3Tag {
+        var version: Int
+        var length: Int
+        var plain: Bool // no unsynchronisation to undo
+        var frames: [Frame]
+    }
+
+    static func readID3(_ b: Bytes, at offset: Int) throws -> ID3Tag? {
+        guard matches(b, offset, "ID3"), offset + 10 <= b.count else { return nil }
+        let version = Int(b[offset + 3])
+        let flags = b[offset + 5]
+        let size = syncsafe(b, offset + 6)
+        guard version >= 2 && version <= 4 else { throw FixError("unknown ID3 version 2.\(version)") }
+        guard offset + 10 + size <= b.count else { throw FixError("damaged ID3 tag") }
+        var length = 10 + size
+        if version == 4 && flags & 0x10 != 0 { length += 10 }
+        var d = Bytes(b[(offset + 10)..<(offset + 10 + size)])
+        let unsync = flags & 0x80 != 0
+        if version < 4 && unsync { d = removeUnsync(d) }
+        if flags & 0x40 != 0 {
+            if version == 2 { throw FixError("uses compressed tags") }
+            guard d.count >= 4 else { throw FixError("damaged ID3 tag") }
+            let skip = version == 3 ? 4 + be32(d, 0) : syncsafe(d, 0)
+            guard skip <= d.count else { throw FixError("damaged ID3 tag") }
+            d.removeFirst(skip)
+        }
+        let raw = try parseFrames(d, version: version, unsync: unsync)
+        return ID3Tag(version: version, length: length, plain: !unsync, frames: raw)
+    }
+
+    // Reading the tags at the end of the file
+
+    struct OldTag {
+        var name: String
+        var frames: [Frame]
+    }
+
+    static let apeNames: [String: String] = [
+        "TITLE": "TIT2", "ARTIST": "TPE1", "ALBUM": "TALB", "ALBUM ARTIST": "TPE2",
+        "ALBUMARTIST": "TPE2", "YEAR": "TYER", "GENRE": "TCON", "TRACK": "TRCK", "DISC": "TPOS",
+        "COMPOSER": "TCOM", "CONDUCTOR": "TPE3", "COPYRIGHT": "TCOP", "PUBLISHER": "TPUB",
+        "LABEL": "TPUB", "BPM": "TBPM", "ISRC": "TSRC", "LYRICIST": "TEXT", "SUBTITLE": "TIT3",
+        "COMPILATION": "TCMP", "COMMENT": "COMM", "LYRICS": "USLT",
+    ]
+
+    static func readAPE(_ b: Bytes, end: Int) throws -> (start: Int, tag: OldTag)? {
+        let footer = end - 32
+        guard matches(b, footer, "APETAGEX") else { return nil }
+        let size = le32(b, footer + 12)
+        let count = le32(b, footer + 16)
+        var start = end - size
+        guard size >= 32 && start >= 0 else { throw FixError("damaged APE tag") }
+
+        var frames: [Frame] = []
+        var pos = start
+        for _ in 0..<count {
+            guard pos + 8 <= footer else { throw FixError("damaged APE tag") }
+            let length = le32(b, pos)
+            let kind = (le32(b, pos + 4) >> 1) & 3
+            pos += 8
+            let keyStart = pos
+            while pos < footer && b[pos] != 0 { pos += 1 }
+            let key = latin1(Bytes(b[keyStart..<pos]))
+            pos += 1
+            guard pos + length <= footer else { throw FixError("damaged APE tag") }
+            let value = Bytes(b[pos..<(pos + length)])
+            pos += length
+            let upper = key.uppercased()
+
+            if kind == 0 {
+                let text = decodeText(value, 3).replacingOccurrences(of: "\0", with: "/")
+                if text.isEmpty { continue }
+                if let id = apeNames[upper] {
+                    if id == "COMM" || id == "USLT" {
+                        frames.append(languageFrame(id, text))
+                    } else if id == "TYER" {
+                        frames.append(textFrame(id, String(text.prefix(4))))
+                    } else {
+                        frames.append(textFrame(id, text))
+                    }
+                } else {
+                    frames.append(customFrame(key, text))
+                }
+            } else if upper == "COVER ART (FRONT)", let zero = value.firstIndex(of: 0) {
+                let image = Bytes(value[(zero + 1)..<value.count])
+                let isPNG = image.count > 4 && image[0] == 0x89 && image[1] == 0x50
+                let mime = isPNG ? "image/png" : "image/jpeg"
+                var body: Bytes = [0]
+                body += Bytes(mime.utf8)
+                body += [0, 3, 0]
+                body += image
+                frames.append(Frame(id: "APIC", body: body))
+            }
+        }
+        if matches(b, start - 32, "APETAGEX") { start -= 32 }
+        return (start, OldTag(name: "APE", frames: frames))
+    }
+
+    static func readID3v1(_ b: Bytes, end: Int) -> OldTag? {
+        let s = end - 128
+        guard matches(b, s, "TAG") else { return nil }
+        // "APETAGEX" also contains "TAG"; don't be fooled by it.
+        if matches(b, s - 3, "APETAGEX") { return nil }
+        func field(_ from: Int, _ n: Int) -> String {
+            var part = Bytes(b[(s + from)..<(s + from + n)])
+            if let zero = part.firstIndex(of: 0) { part = Bytes(part[0..<zero]) }
+            return latin1(part).trimmingCharacters(in: .whitespaces)
+        }
+        var frames: [Frame] = []
+        let parts: [(String, Int, Int)] = [("TIT2", 3, 30), ("TPE1", 33, 30), ("TALB", 63, 30), ("TYER", 93, 4)]
+        for p in parts {
+            let text = field(p.1, p.2)
+            if !text.isEmpty { frames.append(textFrame(p.0, text)) }
+        }
+        let comment = field(97, 30)
+        if !comment.isEmpty { frames.append(languageFrame("COMM", comment)) }
+        if b[s + 125] == 0 && b[s + 126] != 0 {
+            frames.append(textFrame("TRCK", String(b[s + 126])))
+        }
+        let genre = b[s + 127] // 0 is often just an unset field
+        if genre > 0 && genre < 148 { frames.append(textFrame("TCON", "(\(genre))")) }
+        return OldTag(name: "ID3v1", frames: frames)
+    }
+
+    // Lyrics3 v2: "LYRICSBEGIN" ... 6-digit size, "LYRICS200"
+    static func lyrics3Start(_ b: Bytes, end: Int) -> Int? {
+        guard matches(b, end - 9, "LYRICS200"), end >= 15 else { return nil }
+        guard let size = Int(latin1(Bytes(b[(end - 15)..<(end - 9)]))) else { return nil }
+        let start = end - 15 - size
+        return matches(b, start, "LYRICSBEGIN") ? start : nil
+    }
+
+    static func frameKey(_ f: Frame) -> String {
+        if f.id == "TXXX" { return "TXXX:" + (readAllStrings(f.body).first ?? "").uppercased() }
+        return f.id
+    }
+
+    static func looksLikeMP3(_ b: Bytes, _ start: Int, _ end: Int) -> Bool {
+        var i = start
+        while i < end && b[i] == 0 { i += 1 }
+        let stop = min(end - 3, i + 65536)
+        while i < stop {
+            let second = b[i + 1]
+            let third = b[i + 2]
+            let sync = b[i] == 0xFF && (second & 0xE0) == 0xE0
+            let layer3 = (second & 0x06) == 0x02
+            let rates = (third >> 4) != 15 && ((third >> 2) & 3) != 3
+            if sync && layer3 && rates { return true }
+            i += 1
+        }
+        return false
+    }
+
+    /// Lyrics3 can hold the full titles that ID3v1 cut off at 30 characters, and the words of the song.
+    static func readLyrics3(_ b: Bytes, _ start: Int, _ end: Int) -> [Frame] {
+        var frames: [Frame] = []
+        var pos = start + 11
+        let stop = end - 15
+        while pos + 8 <= stop, let size = Int(latin1(Bytes(b[(pos + 3)..<(pos + 8)]))), size >= 0, pos + 8 + size <= stop {
+            let name = latin1(Bytes(b[pos..<(pos + 3)]))
+            let text = latin1(Bytes(b[(pos + 8)..<(pos + 8 + size)])).trimmingCharacters(in: .whitespacesAndNewlines)
+            pos += 8 + size
+            if text.isEmpty { continue }
+            switch name {
+            case "ETT": frames.append(textFrame("TIT2", text))
+            case "EAR": frames.append(textFrame("TPE1", text))
+            case "EAL": frames.append(textFrame("TALB", text))
+            case "LYR": frames.append(languageFrame("USLT", text))
+            default: break
+            }
+        }
+        return frames
+    }
+
+    struct Opened {
+        var frames: [Frame] = []
+        var versions: [String] = []
+        var start = 0
+        var end = 0
+    }
+
+    /// Finds every tag in the file, joins them together (the ID3v2 tag comes first), and finds where the sound is.
+    static func openFile(_ b: Bytes) throws -> Opened {
+        var file = Opened()
+        file.end = b.count
+        while let tag = try readID3(b, at: file.start) {
+            var new: [Frame] = []
+            for f in tag.frames { new.append(try convert(f, version: tag.version)) }
+            if tag.version == 4 { new = downgrade(new) }
+            let have = Set(file.frames.map { frameKey($0) })
+            file.frames += new.filter { !have.contains(frameKey($0)) }
+            file.versions.append("ID3v2.\(tag.version)")
+            file.start += tag.length
+        }
+        var ape: [Frame] = []
+        var v1: [Frame] = []
+        var lyrics3: [Frame] = []
+        while file.end > file.start {
+            let end = file.end
+            if end - 128 >= file.start, let tag = readID3v1(b, end: end) {
+                v1 += tag.frames
+                file.versions.append("ID3v1")
+                file.end = end - 128
+            } else if let tag = try readAPE(b, end: end), tag.start >= file.start {
+                ape += tag.tag.frames
+                file.versions.append("APEv2")
+                file.end = tag.start
+            } else if let start = lyrics3Start(b, end: end), start >= file.start {
+                lyrics3 += readLyrics3(b, start, end)
+                file.versions.append("Lyrics3")
+                file.end = start
+            } else {
+                break
+            }
+        }
+        for f in ape + lyrics3 + v1 {
+            let key = frameKey(f)
+            if let i = file.frames.firstIndex(where: { frameKey($0) == key }) {
+                guard f.id == "TIT2" || f.id == "TPE1" || f.id == "TALB" else { continue }
+                let shown = readAllStrings(file.frames[i].body).joined(separator: "/")
+                let longer = readAllStrings(f.body).joined(separator: "/")
+                // Only a text cut off at about 30 characters is completed.
+                if shown.count >= 28 && shown.count <= 30 && longer.count > shown.count
+                    && longer.lowercased().hasPrefix(shown.lowercased()) {
+                    file.frames[i] = textFrame(f.id, shown + String(longer.dropFirst(shown.count)))
+                }
+            } else {
+                file.frames.append(f)
+            }
+        }
+        return file
+    }
+
+    /// The parts of a comment or lyrics frame.
+    static func readLanguage(_ f: Frame) -> (language: Bytes, name: String, text: String)? {
+        guard let enc = f.body.first, enc <= 3, f.body.count >= 5 else { return nil }
+        var pos = 4
+        let name = readString(f.body, &pos, enc)
+        let text = readString(f.body, &pos, enc)
+        return (Bytes(f.body[1..<4]), name, text)
+    }
+
+    /// The frame behind a field. Comments with a name of their own (such as iTunes' volume data) don't count.
+    static func index(of field: TagField, in frames: [Frame]) -> Int? {
+        if field == .comment {
+            return frames.firstIndex { f in f.id == "COMM" && readLanguage(f)?.name.isEmpty == true }
+        }
+        return frames.firstIndex { $0.id == field.id3 }
+    }
+
+    static func picture(_ f: Frame) -> (mime: String, kind: UInt8, data: Data)? {
+        guard f.id == "APIC", let enc = f.body.first, enc <= 3 else { return nil }
+        var pos = 1
+        let mime = readString(f.body, &pos, 0)
+        guard pos < f.body.count else { return nil }
+        let kind = f.body[pos]
+        pos += 1
+        _ = readString(f.body, &pos, enc)
+        guard pos < f.body.count else { return nil }
+        return (mime, kind, Data(f.body[pos..<f.body.count]))
+    }
+
+    static func coverIndex(_ frames: [Frame]) -> Int? {
+        frames.firstIndex { picture($0)?.kind == 3 } ?? frames.firstIndex { $0.id == "APIC" }
+    }
+
+    static let names: [String: String] = [
+        "TSOP": "Artist, for sorting", "TSOA": "Album, for sorting", "TSOT": "Title, for sorting",
+        "TSO2": "Album artist, for sorting", "TSOC": "Composer, for sorting", "TENC": "Encoded by",
+        "TSSE": "Encoder settings", "TCMP": "Part of a compilation", "TLAN": "Language", "TKEY": "Key",
+        "TMED": "Media", "TLEN": "Length (ms)", "TEXT": "Lyricist", "TOPE": "Original artist", "TOAL": "Original album",
+        "TORY": "Original year", "TDAT": "Date (DDMM)", "TIME": "Time (HHMM)", "TIT3": "Subtitle", "TPE4": "Remixed by",
+        "TOFN": "Original file name", "TFLT": "File type", "TOWN": "Owner", "APIC": "Picture", "PRIV": "Private data",
+        "POPM": "Rating", "PCNT": "Play counter", "UFID": "File identifier", "MCDI": "CD identifier", "IPLS": "People",
+        "GEOB": "Attached file", "CHAP": "Chapter", "CTOC": "Chapter list", "SYLT": "Timed lyrics", "RVA2": "Volume",
+    ]
+
+    /// The frames that are not behind a field or the cover, with keys that stay the same each time the file is read.
+    static func extraFrames(_ frames: [Frame]) -> [(key: String, index: Int)] {
+        var used = Set(TagField.allCases.compactMap { index(of: $0, in: frames) })
+        if let i = coverIndex(frames) { used.insert(i) }
+        var seen: [String: Int] = [:]
+        var out: [(key: String, index: Int)] = []
+        for (i, f) in frames.enumerated() where !used.contains(i) {
+            out.append((key: SongTags.uniqueKey(frameKey(f), &seen), index: i))
+        }
+        return out
+    }
+
+    static func extra(_ f: Frame, key: String) -> ExtraTag {
+        let name = names[f.id].map { "\($0) (\(f.id))" } ?? f.id
+        if f.id == "TXXX" {
+            let parts = readAllStrings(f.body)
+            return ExtraTag(key: key, name: (parts.first ?? "") + " (TXXX)", value: parts.dropFirst().joined(separator: "/"), editable: true)
+        }
+        if f.id.hasPrefix("T") {
+            return ExtraTag(key: key, name: name, value: readAllStrings(f.body).joined(separator: "/"), editable: true)
+        }
+        if f.id == "COMM" || f.id == "USLT", let part = readLanguage(f) {
+            return ExtraTag(key: key, name: (part.name.isEmpty ? name : part.name) + (part.name.isEmpty ? "" : " (\(f.id))"),
+                            value: part.text, editable: false)
+        }
+        if f.id.hasPrefix("W") && f.id != "WXXX" {
+            return ExtraTag(key: key, name: "Link (\(f.id))", value: latin1(f.body), editable: false)
+        }
+        return ExtraTag(key: key, name: name, value: "\(f.body.count) bytes", editable: false)
+    }
+
+    static func info(_ b: Bytes) throws -> SongTags.Info {
+        let file = try openFile(b)
+        var info = SongTags.Info()
+        info.format = "MP3"
+        info.version = file.versions.isEmpty ? "no tags" : file.versions.joined(separator: " + ")
+        info.writable = true
+        for field in TagField.allCases {
+            guard let i = index(of: field, in: file.frames) else { continue }
+            let f = file.frames[i]
+            if field == .comment || field == .lyrics {
+                info.fields[field] = readLanguage(f)?.text ?? ""
+            } else {
+                let text = readAllStrings(f.body).joined(separator: "/")
+                info.fields[field] = field == .genre ? SongTags.genreName(text) : text
+            }
+        }
+        if let i = coverIndex(file.frames) { info.cover = picture(file.frames[i])?.data }
+        info.extras = extraFrames(file.frames).map { extra(file.frames[$0.index], key: $0.key) }
+        return info
+    }
+
+    static func rewrite(_ b: Bytes, _ changes: SongTags.Changes) throws -> Bytes {
+        let file = try openFile(b)
+        guard looksLikeMP3(b, file.start, file.end) else { throw FixError("it doesn't look like MP3 sound") }
+        var frames = file.frames
+
+        // The other tags first, while their keys still match the file.
+        var gone = Set<Int>()
+        for item in extraFrames(frames) {
+            guard let text = changes.extras[item.key], extra(frames[item.index], key: item.key).editable else { continue }
+            if text.isEmpty {
+                gone.insert(item.index)
+            } else if frames[item.index].id == "TXXX" {
+                frames[item.index] = customFrame(readAllStrings(frames[item.index].body).first ?? "", text)
+            } else {
+                frames[item.index] = textFrame(frames[item.index].id, text)
+            }
+        }
+        frames = frames.enumerated().filter { !gone.contains($0.offset) }.map { $0.element }
+
+        for (field, text) in changes.fields {
+            let i = index(of: field, in: frames)
+            if text.isEmpty {
+                if let i = i { frames.remove(at: i) }
+            } else {
+                var new = textFrame(field.id3, text)
+                if field == .comment || field == .lyrics {
+                    new = languageFrame(field.id3, text)
+                    if let i = i, let old = readLanguage(frames[i]) { new.body.replaceSubrange(1..<4, with: old.language) }
+                }
+                if let i = i { frames[i] = new } else { frames.append(new) }
+            }
+            if field == .year { frames.removeAll { $0.id == "TDAT" || $0.id == "TIME" } }
+        }
+
+        for tag in changes.added { frames.append(customFrame(tag.name, tag.value)) }
+        if case .some(.id3(let old)) = changes.restore { frames = old }
+
+        switch changes.cover {
+        case .keep:
+            break
+        case .remove:
+            frames.removeAll { $0.id == "APIC" }
+        case .set(let data):
+            let isPNG = data.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+            var body: Bytes = [0]
+            body += Bytes((isPNG ? "image/png" : "image/jpeg").utf8)
+            body += [0, 3, 0]
+            body += Bytes(data)
+            let new = Frame(id: "APIC", body: body)
+            if let i = coverIndex(frames) { frames[i] = new } else { frames.append(new) }
+        }
+
+        let content = serialise(frames)
+        let size = content.count + 2048
+        guard size < 1 << 28 else { throw FixError("the tag is too large") }
+        var out: Bytes = [0x49, 0x44, 0x33, 3, 0, 0] // "ID3", version 2.3
+        for shift in [21, 14, 7, 0] { out.append(UInt8((size >> shift) & 0x7F)) }
+        out += content
+        out += Bytes(repeating: 0, count: 2048)
+        out += b[file.start..<file.end]
+        return out
+    }
+
+    static func sameSound(_ old: Bytes, _ new: Bytes) throws -> Bool {
+        let a = try openFile(old)
+        let z = try openFile(new)
+        return z.versions == ["ID3v2.3"] && old[a.start..<a.end] == new[z.start..<z.end]
+    }
+}
+
+/// M4A tags: the list of items iTunes and Apple Music use.
+enum MP4 {
+    struct Atom {
+        var type: String
+        var start: Int
+        var header: Int
+        var size: Int
+        var body: Int { start + header }
+        var end: Int { start + size }
+    }
+
+    struct Item {
+        var type: String
+        var bytes: Bytes // the whole item, its own header included
+    }
+
+    /// The boxes between two places in the file. Anything after the last whole box is left out.
+    static func atoms(_ b: Bytes, _ from: Int, _ to: Int) -> [Atom] {
+        var out: [Atom] = []
+        var pos = from
+        while pos + 8 <= to {
+            var size = ID3.be32(b, pos)
+            var header = 8
+            if size == 1 {
+                guard pos + 16 <= to, ID3.be32(b, pos + 8) < 1 << 20 else { break }
+                size = ID3.be32(b, pos + 8) * 4294967296 + ID3.be32(b, pos + 12)
+                header = 16
+            } else if size == 0 {
+                size = to - pos
+            }
+            guard size >= header && pos + size <= to else { break }
+            out.append(Atom(type: ID3.latin1(Bytes(b[(pos + 4)..<(pos + 8)])), start: pos, header: header, size: size))
+            pos += size
+        }
+        return out
+    }
+
+    static func number(_ n: Int, _ count: Int) -> Bytes {
+        var out = Bytes()
+        for i in 0..<count { out.append(UInt8((n >> (8 * (count - 1 - i))) & 0xFF)) }
+        return out
+    }
+
+    static func box(_ type: String, _ body: Bytes) -> Bytes {
+        var out = number(body.count + 8, 4)
+        for u in type.unicodeScalars { out.append(UInt8(truncatingIfNeeded: u.value)) }
+        out += body
+        return out
+    }
+
+    struct Opened {
+        var moov: Atom
+        var udta: Atom?
+        var meta: Atom?
+        var metaSkip = 4 // version and flags before the first box
+        var ilst: Atom?
+        var items: [Item] = []
+    }
+
+    static func openFile(_ b: Bytes) throws -> Opened {
+        let top = atoms(b, 0, b.count)
+        guard top.first?.type == "ftyp", let moov = top.first(where: { $0.type == "moov" }) else {
+            throw FixError("it isn't a normal M4A file")
+        }
+        guard !top.contains(where: { $0.type == "moof" }) else { throw FixError("it is a streaming M4A, which can't be edited") }
+        var file = Opened(moov: moov)
+        file.udta = atoms(b, moov.body, moov.end).first(where: { $0.type == "udta" })
+        if let udta = file.udta { file.meta = atoms(b, udta.body, udta.end).first(where: { $0.type == "meta" }) }
+        if let meta = file.meta {
+            if ID3.matches(b, meta.body + 4, "hdlr") { file.metaSkip = 0 }
+            file.ilst = atoms(b, meta.body + file.metaSkip, meta.end).first(where: { $0.type == "ilst" })
+        }
+        if let ilst = file.ilst {
+            file.items = atoms(b, ilst.body, ilst.end).map { Item(type: $0.type, bytes: Bytes(b[$0.start..<$0.end])) }
+        }
+        return file
+    }
+
+    /// The first value in an item: its kind (1 text, 13 JPEG, 14 PNG, 21 number) and its bytes.
+    static func value(_ item: Item) -> (kind: Int, bytes: Bytes)? {
+        guard let data = atoms(item.bytes, 8, item.bytes.count).first(where: { $0.type == "data" }), data.size >= 16 else { return nil }
+        return (ID3.be32(item.bytes, data.body) & 0xFFFFFF, Bytes(item.bytes[(data.body + 8)..<data.end]))
+    }
+
+    static func dataBox(_ kind: Int, _ value: Bytes) -> Bytes {
+        box("data", number(kind, 4) + number(0, 4) + value)
+    }
+
+    static func bigEndian(_ b: Bytes) -> Int {
+        var n = 0
+        for x in b.prefix(7) { n = n * 256 + Int(x) }
+        return n
+    }
+
+    static func text(_ item: Item) -> String {
+        guard let v = value(item) else { return "" }
+        if item.type == "trkn" || item.type == "disk" {
+            guard v.bytes.count >= 6 else { return "" }
+            let n = Int(v.bytes[2]) * 256 + Int(v.bytes[3])
+            let total = Int(v.bytes[4]) * 256 + Int(v.bytes[5])
+            return n == 0 ? "" : (total > 0 ? "\(n)/\(total)" : "\(n)")
+        }
+        if v.kind == 1 { return ID3.decodeText(v.bytes, 3) }
+        if item.type == "gnre" {
+            let n = bigEndian(v.bytes) - 1
+            return SongTags.genres.indices.contains(n) ? SongTags.genres[n] : ""
+        }
+        if v.kind == 21 || (v.kind == 0 && v.bytes.count <= 4) { return String(bigEndian(v.bytes)) }
+        return "\(v.bytes.count) bytes"
+    }
+
+    static func makeItem(_ field: TagField, _ text: String) throws -> Item? {
+        guard let type = field.mp4 else { return nil }
+        var data = dataBox(1, Bytes(text.utf8))
+        if field == .track || field == .disc {
+            let parts = text.split(separator: "/").map { Int($0.trimmingCharacters(in: .whitespaces)) ?? 0 }
+            let n = parts.first ?? 0
+            let total = parts.count > 1 ? parts[1] : 0
+            guard n > 0 && n < 65536 && total >= 0 && total < 65536 else {
+                throw FixError("\(field.rawValue) must be a number, such as 7 or 7/14")
+            }
+            var bytes = number(0, 2) + number(n, 2)
+            bytes += number(total, 2)
+            if field == .track { bytes += [0, 0] }
+            data = dataBox(0, bytes)
+        } else if field == .bpm {
+            guard let n = Double(text), n > 0, n < 65536 else { throw FixError("BPM must be a number") }
+            data = dataBox(21, number(Int(n.rounded()), 2))
+        }
+        return Item(type: type, bytes: box(type, data))
+    }
+
+    static let names: [String: String] = [
+        "\u{A9}too": "Encoded by", "cpil": "Part of a compilation", "pgap": "Gapless album", "soar": "Artist, for sorting",
+        "soal": "Album, for sorting", "sonm": "Title, for sorting", "soaa": "Album artist, for sorting",
+        "soco": "Composer, for sorting", "apID": "Apple account", "purd": "Purchase date", "stik": "Media kind",
+        "rtng": "Explicit rating", "cnID": "Catalogue number", "desc": "Description", "ldes": "Long description",
+        "xid ": "Vendor identifier", "ownr": "Owner", "covr": "Picture", "gnre": "Genre number",
+    ]
+
+    /// The name of an item; for "----" items, the name written inside it.
+    static func itemName(_ item: Item) -> String {
+        if item.type == "----", let name = atoms(item.bytes, 8, item.bytes.count).first(where: { $0.type == "name" }), name.size > 12 {
+            return ID3.decodeText(Bytes(item.bytes[(name.body + 4)..<name.end]), 3)
+        }
+        return item.type
+    }
+
+    static func isField(_ type: String) -> Bool {
+        type == "covr" || type == "gnre" || TagField.allCases.contains { $0.mp4 == type }
+    }
+
+    static func extraItems(_ items: [Item]) -> [(key: String, index: Int)] {
+        var seen: [String: Int] = [:]
+        var out: [(key: String, index: Int)] = []
+        for (i, item) in items.enumerated() where !isField(item.type) {
+            out.append((key: SongTags.uniqueKey(itemName(item), &seen), index: i))
+        }
+        return out
+    }
+
+    static func info(_ b: Bytes) throws -> SongTags.Info {
+        let file = try openFile(b)
+        var info = SongTags.Info()
+        info.format = "M4A"
+        info.version = file.items.isEmpty ? "no tags" : "iTunes tags"
+        info.writable = true
+        for field in TagField.allCases {
+            if let item = file.items.first(where: { $0.type == field.mp4 }) { info.fields[field] = text(item) }
+        }
+        if info.fields[.genre] == nil, let item = file.items.first(where: { $0.type == "gnre" }) { info.fields[.genre] = text(item) }
+        if let cover = file.items.first(where: { $0.type == "covr" }).flatMap({ value($0) }) { info.cover = Data(cover.bytes) }
+        info.extras = extraItems(file.items).map { entry -> ExtraTag in
+            let item = file.items[entry.index]
+            let shown = names[item.type] ?? itemName(item)
+            return ExtraTag(key: entry.key, name: shown, value: text(item), editable: value(item)?.kind == 1 && item.type != "apID")
+        }
+        return info
+    }
+
+    /// The same item with another text in it.
+    static func replaceText(_ item: Item, _ text: String) -> Item {
+        var body = Bytes()
+        var done = false
+        for part in atoms(item.bytes, 8, item.bytes.count) {
+            if part.type == "data" {
+                if !done { body += dataBox(1, Bytes(text.utf8)) }
+                done = true
+            } else {
+                body += item.bytes[part.start..<part.end]
+            }
+        }
+        return Item(type: item.type, bytes: box(item.type, body))
+    }
+
+    /// A box's contents with one of the boxes inside it swapped for a new one, or added at the end.
+    static func swap(_ b: Bytes, from: Int, to: Int, old: Atom?, new: Bytes) -> Bytes {
+        guard let old = old else {
+            let last = atoms(b, from, to).last?.end ?? from
+            return Bytes(b[from..<last]) + new + Bytes(b[last..<to])
+        }
+        return Bytes(b[from..<old.start]) + new + Bytes(b[old.end..<to])
+    }
+
+    static func rewrite(_ b: Bytes, _ changes: SongTags.Changes) throws -> Bytes {
+        let file = try openFile(b)
+        var items = file.items
+        var gone = Set<Int>()
+        for entry in extraItems(items) {
+            guard let text = changes.extras[entry.key], value(items[entry.index])?.kind == 1 else { continue }
+            if text.isEmpty { gone.insert(entry.index) } else { items[entry.index] = replaceText(items[entry.index], text) }
+        }
+        items = items.enumerated().filter { !gone.contains($0.offset) }.map { $0.element }
+
+        for (field, text) in changes.fields {
+            guard let type = field.mp4 else { continue }
+            if field == .genre { items.removeAll { $0.type == "gnre" } }
+            let i = items.firstIndex { $0.type == type }
+            if text.isEmpty {
+                items.removeAll { $0.type == type }
+            } else if let new = try makeItem(field, text) {
+                if let i = i { items[i] = new } else { items.append(new) }
+            }
+        }
+        switch changes.cover {
+        case .keep:
+            break
+        case .remove:
+            items.removeAll { $0.type == "covr" }
+        case .set(let data):
+            let isPNG = data.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+            let new = Item(type: "covr", bytes: box("covr", dataBox(isPNG ? 14 : 13, Bytes(data))))
+            let i = items.firstIndex { $0.type == "covr" }
+            if let i = i { items[i] = new } else { items.append(new) }
+        }
+
+        for tag in changes.added {
+            var body = box("mean", number(0, 4) + Bytes("com.apple.iTunes".utf8))
+            body += box("name", number(0, 4) + Bytes(tag.name.utf8))
+            body += dataBox(1, Bytes(tag.value.utf8))
+            items.append(Item(type: "----", bytes: box("----", body)))
+        }
+        if case .some(.mp4(let old)) = changes.restore { items = old }
+
+        var list = Bytes()
+        for item in items { list += item.bytes }
+        let ilst = box("ilst", list)
+
+        var metaBody = Bytes()
+        if let meta = file.meta {
+            metaBody = Bytes(b[meta.body..<(meta.body + file.metaSkip)])
+            metaBody += swap(b, from: meta.body + file.metaSkip, to: meta.end, old: file.ilst, new: ilst)
+        } else {
+            var handler = number(0, 8)
+            handler += Bytes("mdirappl".utf8)
+            handler += number(0, 8)
+            handler.append(0)
+            metaBody = number(0, 4) + box("hdlr", handler)
+            metaBody += ilst
+        }
+        let newMeta = box("meta", metaBody)
+        var newUdta = box("udta", newMeta)
+        if let udta = file.udta { newUdta = box("udta", swap(b, from: udta.body, to: udta.end, old: file.meta, new: newMeta)) }
+        var moov = box("moov", swap(b, from: file.moov.body, to: file.moov.end, old: file.udta, new: newUdta))
+
+        // The file says where each piece of sound is, so when the tags before it grow or shrink, those places move too.
+        let shift = moov.count - file.moov.size
+        if shift != 0 { try moveOffsets(&moov, 8, moov.count, after: file.moov.end, by: shift) }
+        return Bytes(b[0..<file.moov.start]) + moov + Bytes(b[file.moov.end..<b.count])
+    }
+
+    /// Finds the tables of sound positions inside a "moov" box.
+    static func offsetTables(_ b: Bytes, _ from: Int, _ to: Int) -> [Atom] {
+        var out: [Atom] = []
+        for atom in atoms(b, from, to) {
+            if atom.type == "stco" || atom.type == "co64" {
+                out.append(atom)
+            } else if ["trak", "mdia", "minf", "stbl"].contains(atom.type) {
+                out += offsetTables(b, atom.body, atom.end)
+            }
+        }
+        return out
+    }
+
+    static func offsets(_ b: Bytes, _ table: Atom) throws -> [(place: Int, value: Int)] {
+        let width = table.type == "stco" ? 4 : 8
+        guard table.size >= table.header + 8 else { throw FixError("the file is damaged") }
+        let count = ID3.be32(b, table.body + 4)
+        guard table.body + 8 + count * width <= table.end else { throw FixError("the file is damaged") }
+        var out: [(place: Int, value: Int)] = []
+        for i in 0..<count {
+            let place = table.body + 8 + i * width
+            let value = width == 4 ? ID3.be32(b, place) : ID3.be32(b, place) * 4294967296 + ID3.be32(b, place + 4)
+            out.append((place: place, value: value))
+        }
+        return out
+    }
+
+    static func moveOffsets(_ moov: inout Bytes, _ from: Int, _ to: Int, after limit: Int, by shift: Int) throws {
+        for table in offsetTables(moov, from, to) {
+            let width = table.type == "stco" ? 4 : 8
+            for entry in try offsets(moov, table) where entry.value >= limit {
+                let moved = entry.value + shift
+                guard width == 8 || moved < 4294967296 else { throw FixError("the file is too large to edit") }
+                moov.replaceSubrange(entry.place..<(entry.place + width), with: number(moved, width))
+            }
+        }
+    }
+
+    /// Checks that all the sound is the same and that every position still points at the same piece of it.
+    static func sameSound(_ old: Bytes, _ new: Bytes) throws -> Bool {
+        let a = try openFile(old)
+        let z = try openFile(new)
+        let before = atoms(old, 0, old.count).filter { $0.type == "mdat" }
+        let after = atoms(new, 0, new.count).filter { $0.type == "mdat" }
+        guard before.count == after.count, !before.isEmpty else { return false }
+        for (x, y) in zip(before, after) where old[x.body..<x.end] != new[y.body..<y.end] { return false }
+        let first = offsetTables(old, a.moov.body, a.moov.end)
+        let second = offsetTables(new, z.moov.body, z.moov.end)
+        guard first.count == second.count else { return false }
+        for (x, y) in zip(first, second) {
+            let from = try offsets(old, x)
+            let to = try offsets(new, y)
+            guard from.count == to.count else { return false }
+            for (p, q) in zip(from, to) {
+                let length = min(16, old.count - p.value, new.count - q.value)
+                guard length > 0 else { return false }
+                let piece = old[p.value..<(p.value + length)]
+                let moved = new[q.value..<(q.value + length)]
+                guard piece == moved else { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// The bulk fixes in the tag editor.
+enum TextFix: String, CaseIterable, Identifiable {
+    case replace = "Find and replace"
+    case capitals = "Capitals On Each Word"
+    case sentence = "First letter only"
+    case upper = "ALL CAPITALS"
+    case lower = "all small letters"
+    case tidy = "Remove extra spaces"
+    var id: String { rawValue }
+
+    func apply(_ text: String, find: String, with new: String) -> String {
+        switch self {
+        case .replace:
+            return find.isEmpty ? text : text.replacingOccurrences(of: find, with: new, options: [.caseInsensitive])
+        case .capitals:
+            // A word already in capitals, such as DJ or R.E.M., stays that way unless the whole text is in capitals.
+            let shouting = text == text.uppercased()
+            let words = text.components(separatedBy: " ").map { word -> String in
+                if !shouting && word.count > 1 && word == word.uppercased() && word != word.lowercased() { return word }
+                return Self.capitalised(word)
+            }
+            return words.joined(separator: " ")
+        case .sentence: return Self.capitalised(text)
+        case .upper: return text.uppercased()
+        case .lower: return text.lowercased()
+        case .tidy: return text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        }
+    }
+
+    /// Small letters, with the first letter a capital even after a bracket or a quote mark.
+    private static func capitalised(_ text: String) -> String {
+        let small = text.lowercased()
+        guard let i = small.firstIndex(where: { $0.isLetter || $0.isNumber }) else { return small }
+        return String(small[..<i]) + small[i...i].uppercased() + String(small[small.index(after: i)...])
+    }
+}
+
+/// Works out tags from a file's name, following a pattern such as "{track} - {title} - {artist} - {album}".
+/// A "/" in the pattern reaches into the folder names. Plain words ("track number - title") work too.
+struct NamePattern {
+    static let words: [(word: String, field: TagField?)] = [
+        ("track number", .track), ("album artist", .albumArtist), ("disc number", .disc), ("track", .track),
+        ("title", .title), ("artist", .artist), ("album", .album), ("year", .year), ("disc", .disc),
+        ("genre", .genre), ("composer", .composer), ("comment", .comment), ("skip", nil),
+    ]
+
+    private let regex: NSRegularExpression
+    private let fields: [TagField?]
+    private let folders: Int
+
+    init(_ pattern: String) throws {
+        let text = pattern.trimmingCharacters(in: .whitespaces)
+        let braces = text.contains("{")
+        var expression = "^"
+        var found: [TagField?] = []
+        var rest = Substring(text)
+        var lastWasField = false
+        while let c = rest.first {
+            var matched: (word: String, field: TagField?)?
+            for entry in Self.words {
+                let want = braces ? "{" + entry.word + "}" : entry.word
+                if rest.lowercased().hasPrefix(want) {
+                    matched = (word: want, field: entry.field)
+                    break
+                }
+            }
+            if let hit = matched {
+                guard !lastWasField else { throw FixError("Put something between the parts, such as a dash or a space.") }
+                switch hit.field {
+                case .some(.track): expression += "(\\d{1,3})"
+                case .some(.disc): expression += "(\\d{1,2})"
+                case .some(.year): expression += "(\\d{4})"
+                default: expression += "([^/]+?)"
+                }
+                found.append(hit.field)
+                rest = rest.dropFirst(hit.word.count)
+                lastWasField = true
+            } else if c == "{" {
+                let word = String(rest.prefix { $0 != "}" }) + "}"
+                throw FixError("\(word) isn't one of the parts. Use the buttons below.")
+            } else if c.isWhitespace {
+                expression += "\\s+"
+                rest = rest.drop { $0.isWhitespace }
+                lastWasField = false
+            } else {
+                expression += NSRegularExpression.escapedPattern(for: String(c))
+                rest = rest.dropFirst()
+                lastWasField = false
+            }
+        }
+        guard found.contains(where: { $0 != nil }) else { throw FixError("Add at least one part, such as {title}.") }
+        fields = found
+        folders = text.filter { $0 == "/" }.count
+        regex = try NSRegularExpression(pattern: expression + "$", options: [.caseInsensitive])
+    }
+
+    /// The tags in a song's file name, or nil when the name doesn't fit the pattern.
+    func read(_ url: URL, underscores: Bool) -> [TagField: String]? {
+        var parts = url.deletingPathExtension().pathComponents.suffix(folders + 1).map { $0 }
+        if underscores { parts = parts.map { $0.replacingOccurrences(of: "_", with: " ") } }
+        let name = parts.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "/")
+        guard let hit = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) else { return nil }
+        var out: [TagField: String] = [:]
+        for (i, field) in fields.enumerated() {
+            guard let field = field, let range = Range(hit.range(at: i + 1), in: name) else { continue }
+            var value = String(name[range]).trimmingCharacters(in: .whitespaces)
+            if field == .track || field == .disc { value = String(Int(value) ?? 0) }
+            out[field] = value
+        }
+        return out
     }
 }
