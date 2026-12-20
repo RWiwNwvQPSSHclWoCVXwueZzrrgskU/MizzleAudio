@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.0
+## Mizzle Audio 1.2.1
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,20 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.1
+
+Bug fixes:
+
+- A song that can't be played is skipped instead of stopping the music, and no longer leaves the song before it playing
+- The song no longer jumps back when headphones are plugged in or the output changes
+- Going back to "Mac's own choice" follows the Mac's output again, and a chosen output is used again when it returns
+- Auto preamp no longer forgets the preamp you set by hand each time the app opens
+- Loudness now follows the volume slider straight away
+- Music alarms are heard even if the player was muted or turned right down
+- Songs played from Up Next are not played a second time, and a removed song is not played next
+- Songs on a drive that was unplugged work again after Reload tags from files
+- New songs in a watched folder still arrive after its playlist is deleted
 
 ### What's new in 1.2
 

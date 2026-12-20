@@ -779,7 +779,9 @@ final class CrossfeedUnit: AUAudioUnit {
 private final class MusicDeck {
     let node = AVAudioPlayerNode()
     var file: AVAudioFile?
-    var startFrame: AVAudioFramePosition = 0
+    var startFrame: AVAudioFramePosition = 0 { didSet { lastFrame = startFrame } }
+    /// The newest known position, for when the sound output has stopped and can't be asked.
+    var lastFrame: AVAudioFramePosition = 0
     var generation = 0
     var trim: Float = 1      // volume levelling
     var fade: Float = 1      // crossfades and pause fades
@@ -888,7 +890,7 @@ final class MusicPlayer: ObservableObject {
         }
     }
     @Published var repeatAll = false { didSet { setting(repeatAll, "musicRepeat") } }
-    @Published var volume: Double = 0.8 { didSet { applyVolume(); setting(volume, "musicVolume") } }
+    @Published var volume: Double = 0.8 { didSet { applyVolume(); applyLoudness(); setting(volume, "musicVolume") } }
     @Published var muted = false { didSet { applyVolume() } }
     @Published var crossfade: Double = 0 { didSet { setting(crossfade, "musicCrossfade") } }
     @Published var rate: Double = 1 { didSet { timePitch.rate = Float(rate); setting(rate, "musicRate"); updateNowPlayingInfo() } }
@@ -982,6 +984,8 @@ final class MusicPlayer: ObservableObject {
     fileprivate var switchingOutput = false
     /// Counts output switches, so only the newest one clears `switchingOutput`.
     private var outputSwitchGeneration = 0
+    /// The device the sound was last sent to on purpose. nil: never, so the system follows the Mac's output by itself.
+    private var sentTo: AudioObjectID?
     /// Levelling results by song path, so a song is only measured once per run.
     private var trimCache: [String: Float] = [:]
     private let submix = AVAudioMixerNode()
@@ -1283,6 +1287,8 @@ extension MusicPlayer {
         preamp = d.double(forKey: "musicPreamp")
         if let saved = (d.array(forKey: "musicEQGains") as? [Double]).flatMap(Self.resample) { gains = saved }
         presetName = d.string(forKey: "musicEQPreset") ?? "Flat"
+        // Put the preamp set by hand back first: switching auto on remembers whatever the preamp is at that moment.
+        if d.bool(forKey: "musicAutoPreamp") { preamp = manualPreamp }
         autoPreampOn = d.bool(forKey: "musicAutoPreamp")
         libraryHidden = inVault
         // Switched on last: asking for notification permission only makes sense once the user turned it on.
@@ -1389,7 +1395,7 @@ extension MusicPlayer {
 
     fileprivate func ensureEngine() throws {
         if !engine.isRunning {
-            if !outputUID.isEmpty { applyOutput() }
+            if !outputUID.isEmpty || sentTo != nil { applyOutput() }
             engine.prepare()
             try engine.start()
         }
@@ -1403,6 +1409,17 @@ extension MusicPlayer {
         outputUID = uid
         UserDefaults.standard.set(uid, forKey: "musicOutputUID")
         outputMayHaveChanged()
+        restartOutput()
+    }
+
+    /// Once the sound has been sent to a chosen device, the system no longer follows the Mac's output, so it is done here.
+    /// Also goes back to a chosen device when it is plugged in again.
+    fileprivate func followOutput() {
+        guard let used = sentTo, let wanted = activeOutput()?.deviceID, wanted != used else { return }
+        restartOutput()
+    }
+
+    private func restartOutput() {
         let deck = decks[active]
         let wasPlaying = isPlaying
         let frame = wasPlaying ? frameOf(deck) : 0
@@ -1445,6 +1462,7 @@ extension MusicPlayer {
                                                      mScope: kAudioObjectPropertyScopeGlobal,
                                                      mElement: kAudioObjectPropertyElementMain)
             AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main) { [weak self] _, _ in
+                self?.followOutput()
                 self?.outputMayHaveChanged()
             }
         }
@@ -1502,10 +1520,12 @@ extension MusicPlayer {
         guard let device = target ?? AudioOutputs.defaultDevice() else { return }
         do {
             try engine.outputNode.auAudioUnit.setDeviceID(device)
+            sentTo = device
         } catch {
             // The chosen output refused: use the Mac's own output instead of staying silent.
             if let fallback = AudioOutputs.defaultDevice(), fallback != device {
                 try? engine.outputNode.auAudioUnit.setDeviceID(fallback)
+                sentTo = device        // noted as tried, so it isn't tried again each time the list of outputs changes
                 errorText = "That output couldn't be used, so the Mac's own output is playing."
             }
         }
@@ -1671,9 +1691,9 @@ extension MusicPlayer {
     fileprivate func frameOf(_ d: MusicDeck) -> AVAudioFramePosition {
         guard let f = d.file else { return 0 }
         if d.node.isPlaying, let nodeTime = d.node.lastRenderTime, let playerTime = d.node.playerTime(forNodeTime: nodeTime) {
-            return min(f.length, max(0, d.startFrame + playerTime.sampleTime))
+            d.lastFrame = min(f.length, max(0, d.startFrame + playerTime.sampleTime))
         }
-        return d.startFrame
+        return d.lastFrame
     }
 
     /// Opens the file on a deck and works out the volume trim for levelling.
@@ -1752,8 +1772,10 @@ extension MusicPlayer {
         return Float(pow(10, gainDB / 20))
     }
 
-    func play(_ id: UUID, startAt: Double? = nil, autostart: Bool = true) {
-        guard let track = lookup(id) else { return }
+    /// Returns false when the song's file can't be opened.
+    @discardableResult
+    func play(_ id: UUID, startAt: Double? = nil, autostart: Bool = true) -> Bool {
+        guard let track = lookup(id) else { return false }
         do {
             let f = try AVAudioFile(forReading: track.url)
             abortCrossfade()
@@ -1766,13 +1788,19 @@ extension MusicPlayer {
             let deck = decks[active]
             load(f, track: track, on: deck)
             beginTrack(track, file: f, deck: deck, startAt: startAt, autostart: autostart)
+            if let i = tracks.firstIndex(where: { $0.id == id }), tracks[i].missing { tracks[i].missing = false }
+            return true
         } catch {
-            errorText = "Could not play \(track.url.lastPathComponent)."
+            // Stop the song before it too, or it would go on playing under this one's name.
+            stopPlayback()
+            decks[active].file = nil
+            duration = 0
             nowPlaying = track
-            isPlaying = false
+            errorText = "Could not play \(track.url.lastPathComponent)."
             if let i = tracks.firstIndex(where: { $0.id == id }) {
                 tracks[i].missing = !FileManager.default.fileExists(atPath: track.url.path)
             }
+            return false
         }
     }
 
@@ -1945,17 +1973,18 @@ extension MusicPlayer {
         if shuffle {
             if tracks.count == 1 { return repeatAll ? tracks[0] : nil }
             let currentArtist = nowPlaying?.artist.lowercased() ?? ""
-            var pool = tracks.indices.filter { $0 != index && !recentShuffle.contains(tracks[$0].id) }
+            var pool = tracks.indices.filter { $0 != index && !tracks[$0].missing && !recentShuffle.contains(tracks[$0].id) }
             if shuffleSpread, !currentArtist.isEmpty {
                 let apart = pool.filter { tracks[$0].artist.lowercased() != currentArtist }
                 if !apart.isEmpty { pool = apart }
             }
-            if pool.isEmpty { pool = tracks.indices.filter { $0 != index } }
-            return tracks[pool.randomElement() ?? 0]
+            if pool.isEmpty { pool = tracks.indices.filter { $0 != index && !tracks[$0].missing } }
+            return pool.randomElement().map { tracks[$0] }
         }
+        // Songs whose files can't be found are passed over.
         let n = (index ?? -1) + 1
-        if n < tracks.count { return tracks[n] }
-        return repeatAll ? tracks[0] : nil
+        if let t = tracks[n...].first(where: { !$0.missing }) { return t }
+        return repeatAll ? tracks.first(where: { !$0.missing }) : nil
     }
 
     /// Remembers the last few songs so shuffle doesn't come straight back to them.
@@ -1971,11 +2000,27 @@ extension MusicPlayer {
     }
 
     fileprivate func advance() {
-        let target = plannedNext ?? chooseNext()
+        var target = plannedNext ?? chooseNext()
         plannedNext = nil
-        guard let t = target else { stopPlayback(); return }
-        play(t.id, startAt: 0)
-        consume(t)
+        var skipped = 0
+        while let t = target {
+            let opened = play(t.id, startAt: 0)
+            consume(t)
+            if opened {
+                if skipped > 0 { errorText = "Skipped \(skipped) song\(skipped == 1 ? "" : "s") that couldn't be played." }
+                return
+            }
+            // One bad file doesn't stop the music, but a missing drive doesn't mean trying thousands of them.
+            skipped += 1
+            target = skipped < 25 ? chooseNext() : nil
+        }
+        stopPlayback()
+    }
+
+    /// Plays a song from the queue now, and takes it out of the queue so it isn't played a second time.
+    func playQueued(_ id: UUID) {
+        play(id)
+        if let i = queue.firstIndex(where: { $0.id == id }) { queue.remove(at: i) }
     }
 
     // MARK: Timer, preloading and crossfade
@@ -2316,6 +2361,20 @@ extension MusicPlayer {
     func reloadTags() {
         guard !libraryHidden else { return }
         refreshChangedTags(tracks, force: true)
+        // Files that were missing may be back, such as after a drive is plugged in again.
+        let gone = tracks.filter { $0.missing }
+        guard !gone.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let back = Set(gone.filter { FileManager.default.fileExists(atPath: $0.url.path) }.map { $0.id })
+            guard !back.isEmpty else { return }
+            DispatchQueue.main.async {
+                let player = MusicPlayer.shared
+                var copy = player.tracks
+                for i in copy.indices where back.contains(copy[i].id) { copy[i].missing = false }
+                player.tracks = copy
+                player.requestTags(copy.filter { back.contains($0.id) }, trim: player.lazyMode)
+            }
+        }
     }
 
     /// Asks for the tags of songs to be read, a few at a time, newest request first.
@@ -2807,6 +2866,7 @@ extension MusicPlayer {
             duration = 0
         }
         tracks.removeAll { ids.contains($0.id) }
+        if let next = preloadedTrack, ids.contains(next.id) { invalidatePreload() }
         cleanupTemp()
     }
 
@@ -3094,7 +3154,7 @@ extension MusicPlayer {
 
     fileprivate func addPaths(_ paths: [String], toPlaylist id: UUID?) {
         guard !paths.isEmpty else { return }
-        if id == nil || id == activePlaylistID {
+        if id == nil || id == activePlaylistID || !playlists.contains(where: { $0.id == id }) {
             add(paths.map { URL(fileURLWithPath: $0) }, autoplay: false)
         } else if let i = playlists.firstIndex(where: { $0.id == id }) {
             let existing = Set(playlists[i].paths)
@@ -3966,6 +4026,9 @@ extension MusicPlayer {
         guard let first = shuffle ? candidates.randomElement() : candidates.first else {
             return "None of the songs in the alarm's playlist can be found."
         }
+        // An alarm that can't be heard is no use.
+        muted = false
+        if volume < 0.1 { volume = 0.3 }
         play(first.id, startAt: 0, autostart: false)
         resume()
         guard isPlaying else { return errorText ?? "The music couldn't start." }
@@ -4965,7 +5028,7 @@ struct MusicNowPlayingView: View {
             } else {
                 List {
                     ForEach(player.queue) { track in
-                        Button { player.play(track.id) } label: {
+                        Button { player.playQueued(track.id) } label: {
                             HStack(spacing: 7) {
                                 Text("\((player.queue.firstIndex(where: { $0.id == track.id }) ?? 0) + 1)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).frame(width: 16)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -7166,9 +7229,9 @@ struct MiniPlayerView: View {
         .padding(.vertical, 6)
         .background(now ? Color.white.opacity(0.08) : Color.clear)
         .contentShape(Rectangle())
-        .onTapGesture { if !now { player.play(r.track.id) } }
+        .onTapGesture { if r.kind == 1 { player.playQueued(r.track.id) } else if !now { player.play(r.track.id) } }
         .contextMenu {
-            if !now { Button("Play") { player.play(r.track.id) } }
+            if !now { Button("Play") { if r.kind == 1 { player.playQueued(r.track.id) } else { player.play(r.track.id) } } }
             if !now { Button("Play next") { player.playNext([r.track.id]) } }
             Button("Add to queue") { player.enqueue([r.track.id]) }
             Divider()
