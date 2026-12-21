@@ -951,6 +951,12 @@ final class MusicPlayer: ObservableObject {
     /// Midnight mode: evens out the volume, holds back the deep bass and brings voices forward a little. It works on
     /// top of the other settings without changing them, so they are all still there when it is switched off.
     @Published var midnight = false { didSet { applyBooster(); applyDynamics(); setting(midnight, "musicMidnight") } }
+    /// When on (default), midnight mode BOOSTS the deep bass to compensate for how we hear less low end at low volume
+    /// (the Fletcher-Munson effect). When off, midnight mode cuts the deep bass instead, which helps avoid disturbing
+    /// neighbours but leaves the sound lean.
+    @Published var midnightBoostsBass = UserDefaults.standard.object(forKey: "musicMidnightBoostsBass") as? Bool ?? true {
+        didSet { setting(midnightBoostsBass, "musicMidnightBoostsBass"); applyBooster() }
+    }
     /// The bass booster rests while midnight mode is on.
     var boosterWorking: Bool { bassLevel != .off && !midnight }
     /// Headphone mode: lets a little of each side reach the other ear, as with speakers.
@@ -986,6 +992,33 @@ final class MusicPlayer: ObservableObject {
     @Published var levelling = false { didSet { setting(levelling, "musicLevelling") } }
     @Published var fadeEnabled = UserDefaults.standard.object(forKey: "musicFadeEnabled") as? Bool ?? true {
         didSet { setting(fadeEnabled, "musicFadeEnabled") }
+    }
+    /// A chosen accent colour that overrides the macOS system accent in the Mizzle Audio window.
+    /// Nil means follow the system.
+    @Published var customAccent: Color? = MusicPlayer.loadAccent() {
+        didSet { MusicPlayer.saveAccent(customAccent) }
+    }
+    /// When on, the chosen accent colour also tints the window background with a gentle wash.
+    @Published var tintBackground = UserDefaults.standard.bool(forKey: "musicTintBackground") {
+        didSet { setting(tintBackground, "musicTintBackground") }
+    }
+    /// The accent colour the window actually uses: custom if set, otherwise the system accent.
+    var chosenAccent: Color { customAccent ?? Color.accentColor }
+
+    static func saveAccent(_ color: Color?) {
+        let key = "musicCustomAccent"
+        let d = UserDefaults.standard
+        guard let color else { d.removeObject(forKey: key); return }
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ns.getRed(&r, green: &g, blue: &b, alpha: &a)
+        d.set([Double(r), Double(g), Double(b), Double(a)], forKey: key)
+    }
+
+    static func loadAccent() -> Color? {
+        let d = UserDefaults.standard
+        guard let parts = d.array(forKey: "musicCustomAccent") as? [Double], parts.count == 4 else { return nil }
+        return Color(.sRGB, red: parts[0], green: parts[1], blue: parts[2], opacity: parts[3])
     }
     @Published var eqPerAlbum = false { didSet { setting(eqPerAlbum, "musicEQPerAlbum") } }
     @Published var titleInMenuBar = false { didSet { setting(titleInMenuBar, "musicTitleInMenuBar") } }
@@ -1316,6 +1349,7 @@ extension MusicPlayer {
         loudComp = d.double(forKey: "musicLoudComp")
         bassLevel = BassLevel(rawValue: d.integer(forKey: "musicBassLevel")) ?? .off
         midnight = d.bool(forKey: "musicMidnight")
+        midnightBoostsBass = d.object(forKey: "musicMidnightBoostsBass") as? Bool ?? true
         headphoneAmount = d.object(forKey: "musicHeadphoneAmount") as? Double ?? 0.5
         headphoneMode = d.bool(forKey: "musicHeadphonesOn")
         perOutput = d.bool(forKey: "musicPerOutput")
@@ -1370,10 +1404,13 @@ extension MusicPlayer {
     fileprivate func applyBooster() {
         guard graphBuilt else { return }
         if midnight {
-            booster.bands[1].gain = -6               // deep bass is what carries through walls
+            // Midnight: boost the deep bass (to make low-volume listening still feel full) or cut it (to avoid
+            // disturbing neighbours), depending on the Options toggle. Voices get a small lift either way.
+            booster.bands[1].gain = midnightBoostsBass ? 6 : -6
             booster.bands[2].frequency = 2500        // where voices are clearest
             booster.bands[2].gain = 2
-            booster.globalGain = 0
+            // When boosting bass the trim comes down a little so headroom stays sane.
+            booster.globalGain = midnightBoostsBass ? -3 : 0
         } else {
             booster.bands[1].gain = Float(bassLevel.lift)
             booster.bands[2].frequency = 250
@@ -3432,14 +3469,19 @@ extension MusicPlayer {
 
     // MARK: Playlist files (.m3u)
 
-    func savePlaylistFile() {
+    enum PlaylistFormat {
+        case m3u, pls
+        var ext: String { self == .pls ? "pls" : "m3u" }
+    }
+
+    func savePlaylistFile(format: PlaylistFormat = .m3u) {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText,
-                                     UTType(filenameExtension: "pls") ?? .plainText]
-        panel.nameFieldStringValue = (playlists.first(where: { $0.id == activePlaylistID })?.name ?? "Mizzle playlist") + ".m3u"
+        panel.allowedContentTypes = [UTType(filenameExtension: format.ext) ?? .plainText]
+        let name = playlists.first(where: { $0.id == activePlaylistID })?.name ?? "Mizzle playlist"
+        panel.nameFieldStringValue = "\(name).\(format.ext)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let songs = tracks.filter { !$0.temporary }
-        let text = url.pathExtension.lowercased() == "pls" ? plsText(for: songs) : m3uText(for: songs)
+        let text = format == .pls ? plsText(for: songs) : m3uText(for: songs)
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
         } catch {
@@ -4034,7 +4076,13 @@ struct MusicPlayerPanel: View {
             }
         }
         .frame(minWidth: 600, minHeight: 480)
-        .background { shortcuts }
+        .tint(player.chosenAccent)
+        .background {
+            if player.tintBackground, player.customAccent != nil {
+                player.chosenAccent.opacity(0.14).ignoresSafeArea()
+            }
+            shortcuts
+        }
     }
 
     private var shortcuts: some View {
@@ -6982,7 +7030,10 @@ struct MusicPlaylistView: View {
                 Button("Undo last tag save") { player.undoTagSave() }
                     .disabled(player.undoableSave.isEmpty)
                 Divider()
-                Button("Save playlist file\u{2026}") { player.savePlaylistFile() }
+                Menu("Save playlist file\u{2026}") {
+                    Button("As M3U\u{2026}") { player.savePlaylistFile(format: .m3u) }
+                    Button("As PLS\u{2026}") { player.savePlaylistFile(format: .pls) }
+                }
                 Divider()
                 Button("Clear playlist", role: .destructive) { player.clearAll(); selection = [] }
             } label: {
@@ -7913,9 +7964,25 @@ struct MusicOptionsView: View {
                     .help("Uses the song's ReplayGain tag when it has one (MP3 and M4A), otherwise measures the loudness as the song starts, and turns it up or down a little.")
                 Toggle("Fade in and out when starting, stopping, pausing and resuming", isOn: $player.fadeEnabled)
                     .help("A short ramp so playback doesn't click or cut off mid-note. Turn off if you want instant transitions.")
+                Toggle("Midnight mode boosts the deep bass (for low-volume listening)", isOn: $player.midnightBoostsBass)
+                    .help("On (default): the deep bass is lifted so low-volume listening still feels full, like the midnight mode on a home theatre. Off: the deep bass is cut instead, which helps avoid disturbing neighbours through walls.")
                 Toggle("Shuffle avoids the same artist twice in a row", isOn: $player.shuffleSpread)
             }
             Section("Look") {
+                HStack {
+                    ColorPicker("Accent colour", selection: Binding(
+                        get: { player.customAccent ?? Color.accentColor },
+                        set: { player.customAccent = $0 }
+                    ), supportsOpacity: false)
+                    Spacer()
+                    Button("Follow system") { player.customAccent = nil }
+                        .controlSize(.small)
+                        .disabled(player.customAccent == nil)
+                }
+                .help("A colour for Mizzle Audio's own highlights, the progress bar, the play button and the cover gradient. Doesn't change the macOS title bar.")
+                Toggle("Also tint the window background", isOn: $player.tintBackground)
+                    .disabled(player.customAccent == nil)
+                    .help("Adds a gentle wash of the accent colour to the main window. Needs a custom accent colour above; otherwise the window follows macOS.")
                 Toggle("Show the visualisation", isOn: $player.visualsOn)
                 Toggle("Show a Lyrics tab", isOn: $showLyricsTab)
                     .help("Shows lyrics from the song's tags, or from a .lrc file with the same name beside the song. Off by default.")

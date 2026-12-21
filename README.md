@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.7
+## Mizzle Audio 1.2.8
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,12 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.8
+
+- **Tidy > Save playlist file** now opens a submenu with **As M3U** and **As PLS** so the format is a one-click choice instead of being hidden in the filename extension.
+- **Accent colour** picker in Options > Look. Pick any colour for Mizzle Audio's own highlights, the progress bar, the play button and the cover gradient. A separate toggle underneath also washes the chosen colour gently across the window background. "Follow system" returns to the macOS accent.
+- **Midnight mode now boosts the deep bass by default**, like a home theatre's midnight mode, so low-volume listening still feels full. An Options > Sound toggle switches it back to cutting the bass if you'd rather keep it quiet for the neighbours.
 
 ### What's new in 1.2.7
 
