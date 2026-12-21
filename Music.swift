@@ -7030,10 +7030,8 @@ struct MusicPlaylistView: View {
                 Button("Undo last tag save") { player.undoTagSave() }
                     .disabled(player.undoableSave.isEmpty)
                 Divider()
-                Menu("Save playlist file\u{2026}") {
-                    Button("As M3U\u{2026}") { player.savePlaylistFile(format: .m3u) }
-                    Button("As PLS\u{2026}") { player.savePlaylistFile(format: .pls) }
-                }
+                Button("Save playlist as M3U\u{2026}") { player.savePlaylistFile(format: .m3u) }
+                Button("Save playlist as PLS\u{2026}") { player.savePlaylistFile(format: .pls) }
                 Divider()
                 Button("Clear playlist", role: .destructive) { player.clearAll(); selection = [] }
             } label: {

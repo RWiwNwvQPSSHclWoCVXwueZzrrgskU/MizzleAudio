@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.8
+## Mizzle Audio 1.2.5
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -68,25 +68,13 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
 
-### What's new in 1.2.8
-
-- **Tidy > Save playlist file** now opens a submenu with **As M3U** and **As PLS** so the format is a one-click choice instead of being hidden in the filename extension.
-- **Accent colour** picker in Options > Look. Pick any colour for Mizzle Audio's own highlights, the progress bar, the play button and the cover gradient. A separate toggle underneath also washes the chosen colour gently across the window background. "Follow system" returns to the macOS accent.
-- **Midnight mode now boosts the deep bass by default**, like a home theatre's midnight mode, so low-volume listening still feels full. An Options > Sound toggle switches it back to cutting the bass if you'd rather keep it quiet for the neighbours.
-
-### What's new in 1.2.7
+### What's new in 1.2.5
 
 - Short fades in and out when starting, stopping, pausing and resuming so there's no click or sudden level. An **Options > Sound** toggle turns it off if you want instant transitions.
 - **Tidy > Find duplicates** opens a sheet listing songs that share the same title, artist and a close length. Tick the copies to drop (the files on disk are not deleted). Per-group "Keep newest" and "Keep largest file" buttons save you ticking.
-- Save and open .pls playlist files alongside .m3u.
-
-### What's new in 1.2.6
-
-- Exclusive audio has been removed. On some outputs (including AirPods Max over USB-C) acquiring exclusive control broke AVAudioEngine's connection to the device and the sound silently moved to the Mac's own speakers. A proper fix needs a different audio stack and will be revisited.
-
-### What's new in 1.2.5
-
-- **Exclusive audio (bit-perfect)** in Options > Sound. Sends music straight to the chosen output at the song's own sample rate, bypassing the Mac's mixer. Other apps can't make a sound through the same output while it's on.
+- Save and open .pls playlist files alongside .m3u, from **Tidy > Save playlist as M3U** / **Save playlist as PLS**.
+- **Accent colour** picker in Options > Look. Pick any colour for Mizzle Audio's own highlights, the progress bar, the play button and the cover gradient. A separate toggle underneath also washes the chosen colour gently across the window background. "Follow system" returns to the macOS accent.
+- **Midnight mode now boosts the deep bass by default**, like a home theatre's midnight mode, so low-volume listening still feels full. An Options > Sound toggle switches it back to cutting the bass if you'd rather keep it quiet for the neighbours.
 
 ### What's new in 1.2.4
 
