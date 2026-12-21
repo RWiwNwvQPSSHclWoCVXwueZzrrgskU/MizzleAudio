@@ -3,6 +3,12 @@
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
 
+### Screenshots
+
+| Library | Player | Equalizer |
+| --- | --- | --- |
+| ![Library view](screenshots/mizzle-library.png) | ![Player view](screenshots/mizzle-player.png) | ![Equalizer with Midnight mode](screenshots/mizzle-equalizer.png) |
+
 ### Playing
 
 - **Playlists**, a **play queue**, shuffle and repeat. Plays **MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF**.
