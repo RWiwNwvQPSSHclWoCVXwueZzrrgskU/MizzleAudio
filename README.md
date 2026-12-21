@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.5
+## Mizzle Audio 1.3
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -67,6 +67,11 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.3
+
+- Fixed a bug where Tidy > Find duplicates (and the other Tidy diagnostic sheets) could silently fail to open after an earlier one had been used in the same session, or while music was playing.
+- The Tidy > Save playlist file submenu is now two plain buttons (Save playlist as M3U / Save playlist as PLS) instead of a submenu, which was prone to closing while you were still hovering over it.
 
 ### What's new in 1.2.5
 

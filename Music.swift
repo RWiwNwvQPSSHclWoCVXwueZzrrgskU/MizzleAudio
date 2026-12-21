@@ -6635,6 +6635,20 @@ final class MusicViewMemo {
     }
 }
 
+/// One item at a time, so the three Tidy diagnostic sheets never fight each other
+/// for presentation (several `.sheet(isPresented:)` on one view can leave later ones
+/// silently refusing to show once an earlier one has been used).
+enum TidySheet: Identifiable {
+    case tagFailures, scanProblems, duplicates
+    var id: Int {
+        switch self {
+        case .tagFailures: return 0
+        case .scanProblems: return 1
+        case .duplicates: return 2
+        }
+    }
+}
+
 struct MusicPlaylistView: View {
     @ObservedObject var player: MusicPlayer
     // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
@@ -6652,10 +6666,8 @@ struct MusicPlaylistView: View {
     @ViewState private var nameDraft = ""
     @ViewState private var browse: MusicBrowse = .all
     @ViewState private var editing: TagEditRequest?
-    @ViewState private var showTagFailures = false
-    @ViewState private var showScanProblems = false
     @ViewState private var showInlineEditor = false
-    @ViewState private var showDuplicates = false
+    @ViewState private var tidySheet: TidySheet?
     @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums
     @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist
     @ViewState private var openAlbum: String?
@@ -6841,14 +6853,15 @@ struct MusicPlaylistView: View {
             .sheet(item: $editing) { request in
                 MusicTagEditor(player: player, tracks: request.tracks) { editing = nil }
             }
-            .sheet(isPresented: $showTagFailures) {
-                MusicTagFailuresView(player: player) { showTagFailures = false }
-            }
-            .sheet(isPresented: $showScanProblems) {
-                MusicScanProblemsView(player: player) { showScanProblems = false }
-            }
-            .sheet(isPresented: $showDuplicates) {
-                MusicDuplicatesView(player: player) { showDuplicates = false }
+            .sheet(item: $tidySheet) { sheet in
+                switch sheet {
+                case .tagFailures:
+                    MusicTagFailuresView(player: player) { tidySheet = nil }
+                case .scanProblems:
+                    MusicScanProblemsView(player: player) { tidySheet = nil }
+                case .duplicates:
+                    MusicDuplicatesView(player: player) { tidySheet = nil }
+                }
             }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
                 var urls: [URL] = []
@@ -7018,14 +7031,14 @@ struct MusicPlaylistView: View {
             Menu {
                 Button("Shuffle the order") { player.shuffleOrder() }
                 Button("Remove duplicates") { player.removeDuplicates() }
-                Button("Find duplicates\u{2026}") { showDuplicates = true }
+                Button("Find duplicates\u{2026}") { tidySheet = .duplicates }
                 Button("Remove missing files") { player.removeMissing() }
                 Button("Reload tags from files") { player.reloadTags() }
-                Button("Show songs with tag problems\u{2026}") { showTagFailures = true }
+                Button("Show songs with tag problems\u{2026}") { tidySheet = .tagFailures }
                     .disabled(player.tagReadFailures.isEmpty)
                 Button("Rescan source folders") { player.rescanSourceFolders() }
                     .disabled(player.scanRoots.isEmpty)
-                Button("Show scan problems\u{2026}") { showScanProblems = true }
+                Button("Show scan problems\u{2026}") { tidySheet = .scanProblems }
                     .disabled(player.scanProblems.isEmpty)
                 Button("Undo last tag save") { player.undoTagSave() }
                     .disabled(player.undoableSave.isEmpty)
