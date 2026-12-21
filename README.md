@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.2
+## Mizzle Audio 1.2.4
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,24 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.4
+
+Reliability on large libraries:
+
+- The folder scanner now skips files it can't read in a few seconds instead of hanging on them, and lists them under "Tidy > Show scan problems" with Reveal in Finder for each.
+- The bottom bar shows which folder is being scanned.
+- "Tidy > Rescan source folders" runs the scan again from the top, picking up anything that was missed.
+
+Tag reading (fixes carried from the planned 1.2.3):
+
+- "Tidy > Reload tags from files" now works on very large libraries: it walks the archive in chunks so the window stays smooth, re-reads every song (not only the ones already in the cache), and skips files that the tag reader hangs on.
+- "Tidy > Show songs with tag problems" lists those skipped files, with Reveal in Finder for each.
+
+Tag editor:
+
+- A "Save cover" button in the tag editor saves the embedded album art to a file.
+- An "Edit" toggle in the Library toolbar opens an inline tag editor beside the list. Pick one song or many; edit the fields together; press Save.
 
 ### What's new in 1.2.2
 

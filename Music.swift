@@ -71,6 +71,22 @@ struct MusicTags {
     var lyrics: String?
     var replayGain: Double?      // dB, from a REPLAYGAIN_TRACK_GAIN tag when the song has one
     var stamp: String?           // the file's size and date when this was read (see MusicPlayer.fileStamp)
+    var readFailed = false       // the reader hung on the file, or AVFoundation couldn't open it
+}
+
+/// One file that Mizzle Audio couldn't read tags from. Shown in Tidy > Show songs with tag problems.
+struct TagReadFailure: Identifiable, Equatable {
+    let id = UUID()
+    let path: String
+    let when: Date
+}
+
+/// One file or folder the folder scanner couldn't read. Shown in Tidy > Show scan problems.
+struct ScanProblem: Identifiable, Equatable {
+    let id = UUID()
+    let path: String
+    let reason: String
+    let when: Date
 }
 
 /// Title, artist, album and cover that were changed inside Mizzle only, for files whose own tags it can't write.
@@ -206,6 +222,7 @@ struct MusicLibraryData: Codable {
     var customPresets: [String: [Double]] = [:]
     var edits: [String: TrackEdit]? = nil
     var history: [PlayEvent]? = nil
+    var scanRoots: [String]? = nil   // folders the person added, so Rescan source folders can re-walk them
 }
 
 /// Ready-made settings for the equalizer. They are written as ten bands (31 Hz up to 16 kHz) and spread across the 24 bands.
@@ -798,6 +815,7 @@ final class MusicLoadStatus: ObservableObject {
     static let shared = MusicLoadStatus()
     @Published fileprivate(set) var finding = false     // looking through folders for songs
     @Published fileprivate(set) var found = 0           // songs found so far while looking
+    @Published fileprivate(set) var scanningPath: String?  // folder the scanner is in right now, for the bar at the bottom
     @Published fileprivate(set) var percent: Int?       // reading the songs' details; nil when nothing is loading
     @Published fileprivate(set) var coverPercent: Int?  // getting every album's cover; nil when not doing that
     var busy: Bool { finding || percent != nil || coverPercent != nil }
@@ -1037,6 +1055,16 @@ final class MusicPlayer: ObservableObject {
     fileprivate var pendingTagResults: [(UUID, MusicTags)] = []   // tags read but not yet shown, applied in one batch
     fileprivate var tagFlushScheduled = false
     fileprivate var tagSaveWork: DispatchWorkItem?
+    /// Files the tag reader couldn't open. Shown in Tidy > Show songs with tag problems.
+    @Published var tagReadFailures: [TagReadFailure] = []
+    /// Folders and files the scanner couldn't read. Shown in Tidy > Show scan problems.
+    @Published var scanProblems: [ScanProblem] = []
+    /// Folders the user has added, so Rescan source folders can re-scan them. Saved with the library.
+    @Published var scanRoots: [String] = [] { didSet { scheduleSave() } }
+    /// Remaining song ids while a Reload tags walk is in progress. Processed a chunk at a time.
+    fileprivate var reloadRemainingIDs: [UUID] = []
+    fileprivate var reloadInProgress = false
+    fileprivate var reloadTotal = 0
     fileprivate var lastTagSave = Date()
     fileprivate var edits: [String: TrackEdit] = [:]
     fileprivate var recentShuffle: [UUID] = []
@@ -2320,9 +2348,28 @@ extension MusicPlayer {
     /// being read, the stamp is left out, so the song is read again next time.
     fileprivate static func readStampedTags(url: URL) async -> MusicTags {
         let before = fileStamp(url.path)
-        var tags = await readTags(url: url)
-        tags.stamp = before == fileStamp(url.path) ? before : nil
+        var tags = await readTagsBounded(url: url, seconds: 20)
+        if !tags.readFailed {
+            tags.stamp = before == fileStamp(url.path) ? before : nil
+        }
         return tags
+    }
+
+    /// Reads a file's tags with a hard time limit. AVFoundation can hang on some corrupted MP3s;
+    /// this gives up on those so one bad file never stalls the reader.
+    fileprivate static func readTagsBounded(url: URL, seconds: Double) async -> MusicTags {
+        await withTaskGroup(of: MusicTags?.self) { group in
+            group.addTask { await readTags(url: url) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            defer { group.cancelAll() }
+            if let result = await group.next(), let tags = result { return tags }
+            var failed = MusicTags()
+            failed.readFailed = true
+            return failed
+        }
     }
 
     /// Reads songs again if their files have changed since their tags were remembered (or all of them, with `force`).
@@ -2330,15 +2377,24 @@ extension MusicPlayer {
     fileprivate func refreshChangedTags(_ list: [MusicTrack], force: Bool = false) {
         var known: [(track: MusicTrack, stamp: String?)] = []
         for t in list where !t.temporary {
-            if let tags = metaCache[t.url.path] { known.append((track: t, stamp: tags.stamp)) }
+            // When forcing (Reload tags from files), songs that have never been read are included too,
+            // so a reload really reads every file, not only the ones already in the cache.
+            if force {
+                known.append((track: t, stamp: metaCache[t.url.path]?.stamp))
+            } else if let tags = metaCache[t.url.path] {
+                known.append((track: t, stamp: tags.stamp))
+            }
         }
         guard !known.isEmpty else { return }
         let songs = known
         DispatchQueue.global(qos: .utility).async {
             var changed: [MusicTrack] = []
             for song in songs {
-                guard let now = MusicPlayer.fileStamp(song.track.url.path) else { continue }
-                if force || now != song.stamp { changed.append(song.track) }
+                if force {
+                    changed.append(song.track)
+                } else if let now = MusicPlayer.fileStamp(song.track.url.path), now != song.stamp {
+                    changed.append(song.track)
+                }
             }
             guard !changed.isEmpty else { return }
             let stale = changed
@@ -2357,10 +2413,15 @@ extension MusicPlayer {
         if let t = nowPlaying, paths.contains(t.url.path) { loadExtras(for: t) }
     }
 
-    /// Tidy > Reload tags from files.
+    /// Tidy > Reload tags from files. Walks the library in small chunks so the window stays smooth
+    /// even on a very large archive, and skips files that the tag reader hangs on.
     func reloadTags() {
         guard !libraryHidden else { return }
-        refreshChangedTags(tracks, force: true)
+        tagReadFailures.removeAll()
+        reloadRemainingIDs = tracks.map(\.id)
+        reloadTotal = reloadRemainingIDs.count
+        reloadInProgress = true
+        reloadNextChunk()
         // Files that were missing may be back, such as after a drive is plugged in again.
         let gone = tracks.filter { $0.missing }
         guard !gone.isEmpty else { return }
@@ -2372,9 +2433,42 @@ extension MusicPlayer {
                 var copy = player.tracks
                 for i in copy.indices where back.contains(copy[i].id) { copy[i].missing = false }
                 player.tracks = copy
-                player.requestTags(copy.filter { back.contains($0.id) }, trim: player.lazyMode)
             }
         }
+    }
+
+    /// Cancels an ongoing Reload tags walk. Anything already read stays read.
+    func cancelReload() {
+        reloadRemainingIDs = []
+        reloadInProgress = false
+    }
+
+    fileprivate func reloadNextChunk() {
+        guard reloadInProgress else { return }
+        // Nothing left to queue? Hold until the last batch of reads finishes, then stop.
+        if reloadRemainingIDs.isEmpty {
+            if metaOrder.isEmpty && metaRunning == 0 {
+                reloadInProgress = false
+                reloadTotal = 0
+                updateLoadStatus()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reloadNextChunk() }
+            return
+        }
+        // Wait until the current chunk has mostly been read before adding the next, so the queue never piles up.
+        if metaOrder.count > 200 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.reloadNextChunk() }
+            return
+        }
+        let chunkSize = 800
+        let takeCount = min(chunkSize, reloadRemainingIDs.count)
+        let batchIDs = Set(reloadRemainingIDs.prefix(takeCount))
+        reloadRemainingIDs.removeFirst(takeCount)
+        let batch = tracks.filter { batchIDs.contains($0.id) }
+        refreshChangedTags(batch, force: true)
+        updateLoadStatus()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.reloadNextChunk() }
     }
 
     /// Asks for the tags of songs to be read, a few at a time, newest request first.
@@ -2421,7 +2515,13 @@ extension MusicPlayer {
                     player.metaPending[id] = nil
                     player.metaRunning -= 1
                     player.loadDone += 1
-                    player.applyMetadata(id: id, path: url.path, tags: tags)
+                    if tags.readFailed {
+                        if player.tagReadFailures.count < 1000 {
+                            player.tagReadFailures.append(TagReadFailure(path: url.path, when: Date()))
+                        }
+                    } else {
+                        player.applyMetadata(id: id, path: url.path, tags: tags)
+                    }
                     player.pumpTags()
                     player.updateLoadStatus()
                 }
@@ -2433,6 +2533,15 @@ extension MusicPlayer {
     /// so reading thousands of songs doesn't redraw the bar thousands of times.
     fileprivate func updateLoadStatus() {
         let status = MusicLoadStatus.shared
+        // During a chunked reload the queue drains between chunks. Show reload progress (not the local
+        // chunk's progress) so the bar doesn't blink off and look like the whole reload has finished.
+        if reloadInProgress && reloadTotal > 0 {
+            let waiting = reloadRemainingIDs.count + metaOrder.count + metaRunning
+            let done = max(0, reloadTotal - waiting)
+            let p = min(99, done * 100 / reloadTotal)
+            if status.percent != p { status.percent = p }
+            return
+        }
         if metaPending.isEmpty && metaRunning == 0 {
             loadTotal = 0
             loadDone = 0
@@ -2449,6 +2558,9 @@ extension MusicPlayer {
         let status = MusicLoadStatus.shared
         scansRunning += 1
         status.finding = true
+        // Remember the folders a person added, so Rescan source folders can re-walk them later.
+        let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        for url in folders where !scanRoots.contains(url.path) { scanRoots.append(url.path) }
         DispatchQueue.global(qos: .userInitiated).async {
             var found: [URL] = []
             for url in urls {
@@ -2456,10 +2568,22 @@ extension MusicPlayer {
                 guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
                     let before = found.count
-                    found += MusicPlayer.audioFiles(in: url) { count in
-                        let total = before + count
-                        DispatchQueue.main.async { if status.finding && total > status.found { status.found = total } }
-                    }
+                    found += MusicPlayer.audioFiles(in: url,
+                        progress: { count in
+                            let total = before + count
+                            DispatchQueue.main.async { if status.finding && total > status.found { status.found = total } }
+                        },
+                        enteredFolder: { folder in
+                            DispatchQueue.main.async { if status.finding { status.scanningPath = folder.path } }
+                        },
+                        onError: { folder, reason in
+                            let problem = ScanProblem(path: folder.path, reason: reason, when: Date())
+                            DispatchQueue.main.async {
+                                let player = MusicPlayer.shared
+                                if player.scanProblems.count < 500 { player.scanProblems.append(problem) }
+                            }
+                        }
+                    )
                 } else if MusicPlayer.knownExtensions.contains(url.pathExtension.lowercased()) {
                     found.append(url)
                 }
@@ -2470,9 +2594,25 @@ extension MusicPlayer {
                 if player.scansRunning == 0 {
                     status.finding = false
                     status.found = 0
+                    status.scanningPath = nil
                 }
                 done(found)
             }
+        }
+    }
+
+    /// Walks every folder the person has added again, so files that were missed the first time (or added since) come in.
+    /// Any files already in the library are skipped by addPaths, so this is safe to run as often as you like.
+    func rescanSourceFolders() {
+        guard !libraryHidden else { return }
+        scanProblems.removeAll()
+        let urls = scanRoots.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else { return }
+        findSongs(in: urls) { [weak self] found in
+            guard let self else { return }
+            let known = Set(self.tracks.map { $0.url.path })
+            let fresh = found.filter { !known.contains($0.path) }
+            if !fresh.isEmpty { self.addPaths(fresh.map { $0.path }, toPlaylist: nil) }
         }
     }
 
@@ -2771,13 +2911,37 @@ extension MusicPlayer {
 
     // MARK: Adding files
 
-    static func audioFiles(in folder: URL, progress: ((Int) -> Void)? = nil) -> [URL] {
-        let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
+    /// Walks a folder for sound files. Reports progress as it goes, which folder it is in now, and any folder
+    /// or file it can't read. Reads folders one at a time with contentsOfDirectory so a single unreachable
+    /// folder is skipped instead of stalling the whole scan.
+    static func audioFiles(in folder: URL,
+                           progress: ((Int) -> Void)? = nil,
+                           enteredFolder: ((URL) -> Void)? = nil,
+                           onError: ((URL, String) -> Void)? = nil) -> [URL] {
         var found: [URL] = []
-        while let item = walker?.nextObject() as? URL {
-            if knownExtensions.contains(item.pathExtension.lowercased()) {
-                found.append(item)
-                if found.count % 200 == 0 { progress?(found.count) }
+        var stack: [URL] = [folder]
+        let keys: [URLResourceKey] = [.isDirectoryKey]
+        let fm = FileManager.default
+        while let current = stack.popLast() {
+            enteredFolder?(current)
+            let contents: [URL]
+            do {
+                contents = try fm.contentsOfDirectory(at: current, includingPropertiesForKeys: keys,
+                                                     options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            } catch {
+                onError?(current, (error as NSError).localizedDescription)
+                continue
+            }
+            // Natural order on this folder, so the scan stays predictable and the list below is stable.
+            let sorted = contents.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            for url in sorted {
+                let isDir = (try? url.resourceValues(forKeys: Set(keys)).isDirectory) ?? false
+                if isDir {
+                    stack.append(url)
+                } else if knownExtensions.contains(url.pathExtension.lowercased()) {
+                    found.append(url)
+                    if found.count % 200 == 0 { progress?(found.count) }
+                }
             }
         }
         return found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
@@ -3357,6 +3521,7 @@ extension MusicPlayer {
         lib.stats = stats
         lib.positions = positions
         lib.watched = watched
+        lib.scanRoots = scanRoots.isEmpty ? nil : scanRoots
         lib.eqMemory = eqMemory
         lib.customPresets = customPresets
         lib.edits = edits.isEmpty ? nil : edits
@@ -3424,6 +3589,7 @@ extension MusicPlayer {
         edits = lib.edits ?? [:]
         history = lib.history ?? []
         watched = lib.watched
+        scanRoots = lib.scanRoots ?? []
         playlists = lib.playlists.isEmpty ? [PlaylistData(name: "Main", paths: [])] : lib.playlists
         var activeID = playlists[0].id
         if let saved = lib.activeID, playlists.contains(where: { $0.id == saved }) { activeID = saved }
@@ -5200,7 +5366,9 @@ final class TagEditModel: ObservableObject {
     @Published private(set) var touched = Set<TagField>()    // fields you changed; only these are saved
     @Published var extras: [ExtraTag] = []
     @Published private(set) var cover: NSImage?
+    @Published private(set) var coverData: Data?                   // the picture's original bytes, for Save cover
     @Published private(set) var coversDiffer = false
+    @Published private(set) var coverByTrack: [UUID: Data] = [:]   // the picture bytes for each song (for batch save)
     @Published var numberSongs = false
     @Published var added: [SongTags.NewTag] = []
     @Published private(set) var saving: Int?                 // how many songs are done
@@ -5279,7 +5447,15 @@ final class TagEditModel: ObservableObject {
         firstExtras = extras
         let covers = Set(tracks.map { t -> Data? in player.edit(for: t)?.artwork ?? found[t.id]?.cover })
         coversDiffer = covers.count > 1
-        if covers.count == 1, let data = covers.first ?? nil { cover = NSImage(data: data) }
+        if covers.count == 1, let data = covers.first ?? nil {
+            cover = NSImage(data: data)
+            coverData = data
+        }
+        var byTrack: [UUID: Data] = [:]
+        for t in tracks {
+            if let data = player.edit(for: t)?.artwork ?? found[t.id]?.cover { byTrack[t.id] = data }
+        }
+        coverByTrack = byTrack
         loading = false
     }
 
@@ -5331,16 +5507,19 @@ final class TagEditModel: ObservableObject {
     }
 
     func isDifferent(_ field: TagField) -> Bool { mixed.contains(field) && !touched.contains(field) }
+    var coverIsUnchanged: Bool { if case .keep = coverChange { return true } else { return false } }
 
     func setCover(_ data: Data) {
         coverChange = .set(data)
         cover = NSImage(data: data)
+        coverData = data
         coversDiffer = false
     }
 
     func removeCover() {
         coverChange = .remove
         cover = nil
+        coverData = nil
         coversDiffer = false
     }
 
@@ -5426,6 +5605,281 @@ final class TagEditModel: ObservableObject {
 
 /// Shows and changes the tags of one song or many, saving them into the files (MP3 and M4A). It can also fill
 /// them in from the file names.
+struct MusicInlineTagPanel: View {
+    @ObservedObject var player: MusicPlayer
+    let tracks: [MusicTrack]
+    @StateObject private var model: TagEditModel
+    @ViewState private var saving = false
+
+    init(player: MusicPlayer, tracks: [MusicTrack]) {
+        self.player = player
+        self.tracks = tracks
+        self._model = StateObject(wrappedValue: TagEditModel(player: player, tracks: tracks))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            heading
+            if tracks.isEmpty {
+                Spacer()
+                Text("Select a song to edit its tags.")
+                    .foregroundStyle(.secondary).font(.callout)
+                    .frame(maxWidth: .infinity).multilineTextAlignment(.center)
+                Spacer()
+            } else if model.loading {
+                ProgressView("Reading tags\u{2026}")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                coverBlock
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(model.fields, id: \.self) { field in
+                            compactRow(field)
+                        }
+                        if !model.unreadable.isEmpty {
+                            Divider()
+                            Text("Can't edit: \(model.unreadable.joined(separator: ", "))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                buttons
+            }
+        }
+        .padding(12)
+        .onAppear { if model.loading { model.load() } }
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(tracks.isEmpty ? "Edit tag" : model.single ? "Edit tag" : "Edit \(tracks.count) songs")
+                .font(.headline)
+            if let name = tracks.first?.url.lastPathComponent {
+                Text(model.single ? name : "Only changed fields are saved.")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            if !model.versions.isEmpty {
+                Text(model.versions.joined(separator: ", "))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            }
+        }
+    }
+
+    private var coverBlock: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Color.secondary.opacity(0.15)
+                if let cover = model.cover {
+                    Image(nsImage: cover).resizable().scaledToFill()
+                } else if model.coversDiffer {
+                    Text("Different").font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: "music.note").foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 70, height: 70)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 4) {
+                Button("Choose\u{2026}") { chooseCover() }.controlSize(.small)
+                Button("Save\u{2026}") { saveCover() }.controlSize(.small)
+                    .disabled(model.coverData == nil && model.coverByTrack.isEmpty)
+                Button("Remove") { model.removeCover() }.controlSize(.small)
+            }
+            Spacer()
+        }
+    }
+
+    private func compactRow(_ field: TagField) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(field.rawValue)
+                .font(.caption)
+                .foregroundStyle(model.touched.contains(field) ? Color.accentColor : Color.secondary)
+            TextField(model.isDifferent(field) ? "Different in each" : "", text: model.binding(field),
+                      axis: field == .lyrics || field == .comment ? .vertical : .horizontal)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(field == .lyrics ? 1...4 : 1...2)
+                .font(.callout)
+        }
+    }
+
+    private var buttons: some View {
+        HStack {
+            if let n = model.saving {
+                ProgressView(value: Double(n), total: Double(max(1, tracks.count))).frame(width: 90)
+                Text("Saving\u{2026}").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text(model.touched.isEmpty && model.added.isEmpty ? "No changes" : "\(model.touched.count) field\(model.touched.count == 1 ? "" : "s") changed")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Save") {
+                saving = true
+                model.save(pattern: nil, underscores: false) { saving = false }
+            }
+            .disabled(model.touched.isEmpty && model.added.isEmpty && model.coverIsUnchanged)
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func chooseCover() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a cover picture"
+        panel.allowedContentTypes = [.image]
+        guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
+        model.setCover(data)
+    }
+
+    private func saveCover() {
+        if (model.single || !model.coversDiffer), let data = model.coverData {
+            let panel = NSSavePanel()
+            panel.title = "Save cover"
+            let baseName: String = {
+                if let t = tracks.first {
+                    let album = model.values[.album] ?? ""
+                    return album.isEmpty ? t.url.deletingPathExtension().lastPathComponent : album
+                }
+                return "cover"
+            }()
+            let ext = coverExtensionBytes(data)
+            panel.nameFieldStringValue = "\(sanitised(baseName)).\(ext)"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try? data.write(to: url)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Choose a folder to save the covers into"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        var seen: [String: Int] = [:]
+        for track in tracks {
+            guard let data = model.coverByTrack[track.id] else { continue }
+            let ext = coverExtensionBytes(data)
+            let base = sanitised(track.url.deletingPathExtension().lastPathComponent)
+            seen[base, default: 0] += 1
+            let n = seen[base] ?? 1
+            let name = n == 1 ? "\(base).\(ext)" : "\(base) (\(n)).\(ext)"
+            try? data.write(to: folder.appendingPathComponent(name))
+        }
+    }
+
+    private func coverExtensionBytes(_ data: Data) -> String {
+        let p = data.prefix(4)
+        if p == Data([0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if p.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        return "jpg"
+    }
+
+    private func sanitised(_ s: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:?*|\"<>")
+        let out = String(s.unicodeScalars.filter { !bad.contains($0) }).trimmingCharacters(in: .whitespaces)
+        return out.isEmpty ? "cover" : out
+    }
+}
+
+struct MusicScanProblemsView: View {
+    @ObservedObject var player: MusicPlayer
+    var close: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Scan problems").font(.headline)
+                Spacer()
+                Text("\(player.scanProblems.count) item\(player.scanProblems.count == 1 ? "" : "s")")
+                    .foregroundStyle(.secondary).font(.subheadline)
+            }
+            .padding(14)
+            Divider()
+            if player.scanProblems.isEmpty {
+                Spacer()
+                Text("No scan problems to show.").foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                List {
+                    ForEach(player.scanProblems) { prob in
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(URL(fileURLWithPath: prob.path).lastPathComponent).lineLimit(1)
+                                Text(prob.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                Text(prob.reason).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                            }
+                            Spacer()
+                            Button {
+                                NSWorkspace.shared.selectFile(prob.path, inFileViewerRootedAtPath: "")
+                            } label: { Image(systemName: "folder") }.buttonStyle(.borderless).help("Reveal in Finder")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .listStyle(.inset)
+            }
+            Divider()
+            HStack {
+                Text("These folders or files couldn't be read during the scan. Permissions, a disconnected drive, or a damaged folder are common reasons. Fix the issue and run Tidy > Rescan source folders.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear") { player.scanProblems.removeAll() }.disabled(player.scanProblems.isEmpty)
+                Button("Done") { close() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
+        }
+        .frame(minWidth: 620, minHeight: 440)
+    }
+}
+
+struct MusicTagFailuresView: View {
+    @ObservedObject var player: MusicPlayer
+    var close: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Songs with tag problems").font(.headline)
+                Spacer()
+                Text("\(player.tagReadFailures.count) file\(player.tagReadFailures.count == 1 ? "" : "s")")
+                    .foregroundStyle(.secondary).font(.subheadline)
+            }
+            .padding(14)
+            Divider()
+            if player.tagReadFailures.isEmpty {
+                Spacer()
+                Text("No problems to show.").foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                List {
+                    ForEach(player.tagReadFailures) { fail in
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(URL(fileURLWithPath: fail.path).lastPathComponent).lineLimit(1)
+                                Text(fail.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button {
+                                NSWorkspace.shared.selectFile(fail.path, inFileViewerRootedAtPath: "")
+                            } label: { Image(systemName: "folder") }.buttonStyle(.borderless).help("Reveal in Finder")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .listStyle(.inset)
+            }
+            Divider()
+            HStack {
+                Text("These files took too long to read, or Mizzle Audio couldn't open them. The writer in another tag editor (or an earlier edit here) may have left them in a form AVFoundation can't parse. Try re-editing in another editor, then Reload tags.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear") { player.tagReadFailures.removeAll() }.disabled(player.tagReadFailures.isEmpty)
+                Button("Done") { close() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
+        }
+        .frame(minWidth: 620, minHeight: 440)
+    }
+}
+
 struct MusicTagEditor: View {
     @StateObject private var model: TagEditModel
     var onClose: () -> Void
@@ -5559,6 +6013,8 @@ struct MusicTagEditor: View {
                 Text("\(rep.pixelsWide) \u{00D7} \(rep.pixelsHigh)").font(.caption2).foregroundStyle(.secondary)
             }
             Button("Choose cover\u{2026}") { chooseCover() }.controlSize(.small)
+            Button("Save cover\u{2026}") { saveCover() }.controlSize(.small)
+                .disabled(model.coverData == nil && model.coverByTrack.isEmpty)
             Button("Remove cover") { model.removeCover() }.controlSize(.small)
         }
         .frame(width: 130)
@@ -5586,6 +6042,56 @@ struct MusicTagEditor: View {
                 }
             }
         }
+    }
+
+    /// Saves the embedded album cover to disk. One song, one file; many songs, a folder of files named by the song.
+    private func saveCover() {
+        if model.single || (!model.coversDiffer && model.coverData != nil) {
+            guard let data = model.coverData else { return }
+            let panel = NSSavePanel()
+            panel.title = "Save cover"
+            let baseName = model.tracks.first.map {
+                let album = model.values[.album] ?? ""
+                return album.isEmpty ? $0.url.deletingPathExtension().lastPathComponent : album
+            } ?? "cover"
+            let ext = coverExtension(for: data)
+            let safe = sanitise(baseName)
+            panel.nameFieldStringValue = "\(safe).\(ext)"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try? data.write(to: url)
+            return
+        }
+        // Multiple or differing covers: pick a folder and save each song's own cover.
+        let panel = NSOpenPanel()
+        panel.title = "Choose a folder to save the covers into"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        var seen: [String: Int] = [:]
+        for track in model.tracks {
+            guard let data = model.coverByTrack[track.id] else { continue }
+            let ext = coverExtension(for: data)
+            let base = sanitise(track.url.deletingPathExtension().lastPathComponent)
+            seen[base, default: 0] += 1
+            let n = seen[base] ?? 1
+            let name = n == 1 ? "\(base).\(ext)" : "\(base) (\(n)).\(ext)"
+            try? data.write(to: folder.appendingPathComponent(name))
+        }
+    }
+
+    private func coverExtension(for data: Data) -> String {
+        let p = data.prefix(4)
+        if p == Data([0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if p.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        return "jpg"
+    }
+
+    private func sanitise(_ s: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:?*|\"<>")
+        let out = String(s.unicodeScalars.filter { !bad.contains($0) }).trimmingCharacters(in: .whitespaces)
+        return out.isEmpty ? "cover" : out
     }
 
     /// Reads a picture and makes it a sensible size for a tag: at most 1000 pixels on its long side.
@@ -5860,6 +6366,9 @@ struct MusicPlaylistView: View {
     @ViewState private var nameDraft = ""
     @ViewState private var browse: MusicBrowse = .all
     @ViewState private var editing: TagEditRequest?
+    @ViewState private var showTagFailures = false
+    @ViewState private var showScanProblems = false
+    @ViewState private var showInlineEditor = false
     @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums
     @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist
     @ViewState private var openAlbum: String?
@@ -6001,6 +6510,11 @@ struct MusicPlaylistView: View {
 
     private func targets(_ t: MusicTrack) -> Set<UUID> { selection.contains(t.id) ? selection : [t.id] }
 
+    /// A string that changes when the selection changes, used as a .id so the inline tag panel re-reads its tags.
+    private var selectionFingerprint: String {
+        selection.map { $0.uuidString }.sorted().joined(separator: ",")
+    }
+
     var body: some View {
         if player.libraryHidden || (player.privacyMasked && player.vaultLocked) {
             MusicHiddenNotice()
@@ -6017,9 +6531,20 @@ struct MusicPlaylistView: View {
                 if viewMode == 1 {
                     albumArea
                 } else {
-                    header
-                    Divider()
-                    list
+                    HStack(spacing: 0) {
+                        VStack(spacing: 0) {
+                            header
+                            Divider()
+                            list
+                        }
+                        if showInlineEditor {
+                            Divider()
+                            MusicInlineTagPanel(player: player, tracks: shown.filter { selection.contains($0.id) })
+                                .id(selectionFingerprint)
+                                .frame(width: 320)
+                                .background(Color.secondary.opacity(0.06))
+                        }
+                    }
                 }
                 Divider()
                 queueSection
@@ -6028,6 +6553,12 @@ struct MusicPlaylistView: View {
             }
             .sheet(item: $editing) { request in
                 MusicTagEditor(player: player, tracks: request.tracks) { editing = nil }
+            }
+            .sheet(isPresented: $showTagFailures) {
+                MusicTagFailuresView(player: player) { showTagFailures = false }
+            }
+            .sheet(isPresented: $showScanProblems) {
+                MusicScanProblemsView(player: player) { showScanProblems = false }
             }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
                 var urls: [URL] = []
@@ -6178,6 +6709,12 @@ struct MusicPlaylistView: View {
             .fixedSize()
             TextField("Filter", text: $filter)
                 .textFieldStyle(.roundedBorder)
+            Toggle(isOn: $showInlineEditor) {
+                Label("Edit", systemImage: "pencil.and.list.clipboard")
+            }
+            .toggleStyle(.button)
+            .fixedSize()
+            .help("Show the tag editor beside the list")
             Menu {
                 ForEach(MusicSortKey.allCases) { key in
                     Button("By \(key.rawValue.lowercased())") { player.sort(by: key, ascending: ascending) }
@@ -6193,6 +6730,12 @@ struct MusicPlaylistView: View {
                 Button("Remove duplicates") { player.removeDuplicates() }
                 Button("Remove missing files") { player.removeMissing() }
                 Button("Reload tags from files") { player.reloadTags() }
+                Button("Show songs with tag problems\u{2026}") { showTagFailures = true }
+                    .disabled(player.tagReadFailures.isEmpty)
+                Button("Rescan source folders") { player.rescanSourceFolders() }
+                    .disabled(player.scanRoots.isEmpty)
+                Button("Show scan problems\u{2026}") { showScanProblems = true }
+                    .disabled(player.scanProblems.isEmpty)
                 Button("Undo last tag save") { player.undoTagSave() }
                     .disabled(player.undoableSave.isEmpty)
                 Divider()
@@ -6563,8 +7106,14 @@ struct MusicLoadIndicator: View {
                     .monospacedDigit()
             } else if status.finding {
                 ProgressView().progressViewStyle(.circular).controlSize(.small)
-                Text(status.found > 0 ? "Finding songs\u{2026} \(status.found) found" : "Finding songs\u{2026}")
-                    .monospacedDigit()
+                let lastBit = status.scanningPath.flatMap { URL(fileURLWithPath: $0).lastPathComponent }
+                let label = status.found > 0 ? "Finding songs\u{2026} \(status.found) found" : "Finding songs\u{2026}"
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label).monospacedDigit()
+                    if let folder = lastBit, !folder.isEmpty {
+                        Text("In: \(folder)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
             } else if let p = status.percent {
                 ProgressView(value: Double(p), total: 100)
                     .progressViewStyle(.linear)
