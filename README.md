@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.5
+## Mizzle Audio 1.2.6
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,10 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.6
+
+- Exclusive audio has been removed. On some outputs (including AirPods Max over USB-C) acquiring exclusive control broke AVAudioEngine's connection to the device and the sound silently moved to the Mac's own speakers. A proper fix needs a different audio stack and will be revisited.
 
 ### What's new in 1.2.5
 

@@ -975,14 +975,6 @@ final class MusicPlayer: ObservableObject {
     /// Not saved: when on, the equalizer and tone controls are bypassed and the level is matched so only the tone changes.
     @Published var compareFlat = false { didSet { applyEQ(); applyTone(); applyBooster() } }
     @Published var levelling = false { didSet { setting(levelling, "musicLevelling") } }
-    @Published var exclusiveMode = UserDefaults.standard.bool(forKey: "musicExclusiveMode") {
-        didSet {
-            setting(exclusiveMode, "musicExclusiveMode")
-            applyExclusiveMode()
-        }
-    }
-    /// The device we currently hold exclusive control of, so we can give it back cleanly.
-    fileprivate var hoggedDevice: AudioObjectID?
     @Published var eqPerAlbum = false { didSet { setting(eqPerAlbum, "musicEQPerAlbum") } }
     @Published var titleInMenuBar = false { didSet { setting(titleInMenuBar, "musicTitleInMenuBar") } }
     @Published var notifyOnChange = false {
@@ -1162,71 +1154,6 @@ enum AudioOutputs {
         let status = withUnsafeMutablePointer(to: &value) { AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0) }
         guard status == noErr, let value else { return nil }
         return value.takeRetainedValue() as String
-    }
-
-    /// Who currently holds exclusive ("hog") control of the device: -1 means free, our PID means us,
-    /// another PID means another app has it.
-    static func hogOwner(_ device: AudioObjectID) -> pid_t {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyHogMode,
-                                                 mScope: kAudioObjectPropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value: pid_t = -1
-        var size = UInt32(MemoryLayout<pid_t>.size)
-        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value)
-        return status == noErr ? value : -1
-    }
-
-    /// Asks the device for exclusive control. No other app can send sound to it until we release it.
-    /// Returns true on success, or when we already hold it. Returns false if another app holds it.
-    @discardableResult
-    static func acquireHogMode(_ device: AudioObjectID) -> Bool {
-        let mine = getpid()
-        let now = hogOwner(device)
-        if now == mine { return true }
-        if now != -1 { return false }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyHogMode,
-                                                 mScope: kAudioObjectPropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value: pid_t = mine
-        let size = UInt32(MemoryLayout<pid_t>.size)
-        let status = AudioObjectSetPropertyData(device, &address, 0, nil, size, &value)
-        return status == noErr && hogOwner(device) == mine
-    }
-
-    /// Hands control of the device back to the system, so other apps can use it again.
-    static func releaseHogMode(_ device: AudioObjectID) {
-        let mine = getpid()
-        guard hogOwner(device) == mine else { return }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyHogMode,
-                                                 mScope: kAudioObjectPropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value: pid_t = -1
-        let size = UInt32(MemoryLayout<pid_t>.size)
-        _ = AudioObjectSetPropertyData(device, &address, 0, nil, size, &value)
-    }
-
-    /// The sample rate the device is set to right now.
-    static func sampleRate(_ device: AudioObjectID) -> Double? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
-                                                 mScope: kAudioObjectPropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value: Float64 = 0
-        var size = UInt32(MemoryLayout<Float64>.size)
-        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value)
-        return status == noErr ? value : nil
-    }
-
-    /// Changes the device's sample rate. Needed to match the song's own rate for bit-perfect playback.
-    @discardableResult
-    static func setSampleRate(_ device: AudioObjectID, _ rate: Double) -> Bool {
-        if let current = sampleRate(device), abs(current - rate) < 0.5 { return true }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
-                                                 mScope: kAudioObjectPropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value = Float64(rate)
-        let size = UInt32(MemoryLayout<Float64>.size)
-        let status = AudioObjectSetPropertyData(device, &address, 0, nil, size, &value)
-        return status == noErr
     }
 }
 
@@ -1619,58 +1546,16 @@ extension MusicPlayer {
     fileprivate func applyOutput() {
         let target = outputUID.isEmpty ? nil : AudioOutputs.list().first { $0.id == outputUID }?.deviceID
         guard let device = target ?? AudioOutputs.defaultDevice() else { return }
-        releaseHogIfDifferent(device)
         do {
             try engine.outputNode.auAudioUnit.setDeviceID(device)
             sentTo = device
-            applyExclusiveToDevice(device)
         } catch {
             // The chosen output refused: use the Mac's own output instead of staying silent.
             if let fallback = AudioOutputs.defaultDevice(), fallback != device {
                 try? engine.outputNode.auAudioUnit.setDeviceID(fallback)
                 sentTo = device        // noted as tried, so it isn't tried again each time the list of outputs changes
-                applyExclusiveToDevice(fallback)
                 errorText = "That output couldn't be used, so the Mac's own output is playing."
             }
-        }
-    }
-
-    /// Switches exclusive mode on or off on the device that is currently playing.
-    fileprivate func applyExclusiveMode() {
-        guard let device = sentTo else { return }
-        if exclusiveMode {
-            applyExclusiveToDevice(device)
-        } else if let owned = hoggedDevice {
-            AudioOutputs.releaseHogMode(owned)
-            hoggedDevice = nil
-        }
-    }
-
-    /// Takes exclusive control of a device and sets its sample rate to match the current song, so the Mac's mixer
-    /// does no resampling. When exclusive mode is off, this does nothing.
-    fileprivate func applyExclusiveToDevice(_ device: AudioObjectID) {
-        guard exclusiveMode else { return }
-        if AudioOutputs.acquireHogMode(device) {
-            hoggedDevice = device
-            matchSampleRateForCurrentTrack(device)
-        } else {
-            // Another app has it. Leave exclusive mode on for next time, but tell the person.
-            errorText = "Another app has exclusive control of that output; Mizzle Audio is sharing it for now."
-        }
-    }
-
-    /// If the current song has a native sample rate different from the device, switch the device to match it.
-    fileprivate func matchSampleRateForCurrentTrack(_ device: AudioObjectID) {
-        guard let file = decks[active].file else { return }
-        let rate = file.processingFormat.sampleRate
-        AudioOutputs.setSampleRate(device, rate)
-    }
-
-    /// Lets go of a device we hold exclusive control of, so a fresh device can be set.
-    fileprivate func releaseHogIfDifferent(_ newDevice: AudioObjectID) {
-        if let owned = hoggedDevice, owned != newDevice {
-            AudioOutputs.releaseHogMode(owned)
-            hoggedDevice = nil
         }
     }
 
@@ -1846,10 +1731,6 @@ extension MusicPlayer {
         deck.node.stop()
         engine.connect(deck.node, to: submix, fromBus: 0, toBus: index, format: f.processingFormat)
         deck.file = f
-        // In exclusive mode, match the device's sample rate to the new song's rate so no resampling happens.
-        if exclusiveMode, let device = hoggedDevice {
-            AudioOutputs.setSampleRate(device, f.processingFormat.sampleRate)
-        }
         if !levelling {
             deck.trim = 1
         } else if let known = knownTrim(for: track) {
@@ -7762,9 +7643,6 @@ struct MusicOptionsView: View {
                 }
                 .onAppear { player.refreshOutputs() }
                 Text("Choose where Mizzle Audio plays, for example your headphones or AirPlay speakers. The video player and other apps keep using the Mac's own output.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Toggle("Exclusive audio (bit-perfect)", isOn: $player.exclusiveMode)
-                Text("Sends sound straight to the chosen output at the song's own sample rate, bypassing the Mac's mixer. Other apps can't make a sound through the same output while this is on, and the volume keys may not work.")
                     .font(.footnote).foregroundStyle(.secondary)
                 HStack {
                     Text("Crossfade")
