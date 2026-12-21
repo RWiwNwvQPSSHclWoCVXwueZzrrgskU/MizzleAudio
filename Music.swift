@@ -89,6 +89,15 @@ struct ScanProblem: Identifiable, Equatable {
     let when: Date
 }
 
+/// A group of songs that look like duplicates of each other (same title + artist, close duration).
+/// Shown in Tidy > Find duplicates.
+struct DuplicateGroup: Identifiable {
+    let id = UUID()
+    let title: String
+    let artist: String
+    var tracks: [MusicTrack]
+}
+
 /// Title, artist, album and cover that were changed inside Mizzle only, for files whose own tags it can't write.
 struct TrackEdit: Codable, Equatable {
     var title: String?
@@ -975,6 +984,9 @@ final class MusicPlayer: ObservableObject {
     /// Not saved: when on, the equalizer and tone controls are bypassed and the level is matched so only the tone changes.
     @Published var compareFlat = false { didSet { applyEQ(); applyTone(); applyBooster() } }
     @Published var levelling = false { didSet { setting(levelling, "musicLevelling") } }
+    @Published var fadeEnabled = UserDefaults.standard.object(forKey: "musicFadeEnabled") as? Bool ?? true {
+        didSet { setting(fadeEnabled, "musicFadeEnabled") }
+    }
     @Published var eqPerAlbum = false { didSet { setting(eqPerAlbum, "musicEQPerAlbum") } }
     @Published var titleInMenuBar = false { didSet { setting(titleInMenuBar, "musicTitleInMenuBar") } }
     @Published var notifyOnChange = false {
@@ -1296,6 +1308,7 @@ extension MusicPlayer {
         bassBoost = d.double(forKey: "musicBass")
         trebleBoost = d.double(forKey: "musicTreble")
         levelling = d.bool(forKey: "musicLevelling")
+        fadeEnabled = d.object(forKey: "musicFadeEnabled") as? Bool ?? true
         manualPreamp = d.double(forKey: "musicManualPreamp")
         compressorOn = d.bool(forKey: "musicCompOn")
         compressorAmount = d.object(forKey: "musicCompAmount") as? Double ?? 0.4
@@ -1852,7 +1865,17 @@ extension MusicPlayer {
         if autostart {
             do {
                 try ensureEngine()
-                scheduleAndPlay(deck, from: deck.startFrame)
+                if fadeEnabled {
+                    // A short fade-in so the song doesn't start with a click or a sudden level.
+                    deck.fade = 0
+                    deck.applyVolume()
+                    scheduleAndPlay(deck, from: deck.startFrame)
+                    ramp(deck, to: 1, over: 0.15)
+                } else {
+                    deck.fade = 1
+                    deck.applyVolume()
+                    scheduleAndPlay(deck, from: deck.startFrame)
+                }
                 notifyChange(track)
             } catch {
                 isPlaying = false
@@ -1911,11 +1934,18 @@ extension MusicPlayer {
         timer = nil
         meter.reset()
         savePositionNow()
-        ramp(d, to: 0, over: 0.12) { [weak d] in
-            d?.generation += 1
-            d?.node.stop()
-            d?.fade = 1
-            d?.applyVolume()
+        if fadeEnabled {
+            ramp(d, to: 0, over: 0.12) { [weak d] in
+                d?.generation += 1
+                d?.node.stop()
+                d?.fade = 1
+                d?.applyVolume()
+            }
+        } else {
+            d.generation += 1
+            d.node.stop()
+            d.fade = 1
+            d.applyVolume()
         }
         updateNowPlayingInfo()
     }
@@ -1930,10 +1960,16 @@ extension MusicPlayer {
         cancelRamp()
         do {
             try ensureEngine()
-            d.fade = 0
-            d.applyVolume()
-            scheduleAndPlay(d, from: d.startFrame >= f.length ? 0 : d.startFrame)
-            ramp(d, to: 1, over: 0.12)
+            if fadeEnabled {
+                d.fade = 0
+                d.applyVolume()
+                scheduleAndPlay(d, from: d.startFrame >= f.length ? 0 : d.startFrame)
+                ramp(d, to: 1, over: 0.12)
+            } else {
+                d.fade = 1
+                d.applyVolume()
+                scheduleAndPlay(d, from: d.startFrame >= f.length ? 0 : d.startFrame)
+            }
             updateNowPlayingInfo()
         } catch {
             errorText = "Could not start playback."
@@ -1961,23 +1997,34 @@ extension MusicPlayer {
         if let t = tracks[safe: max(0, index - 1)] { play(t.id) }
     }
 
-    /// Stops the sound and goes back to the start of the song, keeping the playlist.
+    /// Stops the sound and goes back to the start of the song, keeping the playlist. Fades out briefly first
+    /// so the stop doesn't click or cut off mid-note.
     func stopPlayback() {
         abortCrossfade()
         invalidatePreload()
-        cancelRamp()
-        for d in decks {
-            d.generation += 1
-            d.node.stop()
-            d.fade = 1
-            d.applyVolume()
-        }
-        decks[active].startFrame = 0
+        let wasPlaying = isPlaying
         isPlaying = false
-        clock.position = 0
         timer?.invalidate()
         timer = nil
         meter.reset()
+        let d = decks[active]
+        let finish = { [weak self, weak d] in
+            guard let self, let d else { return }
+            for deck in self.decks {
+                deck.generation += 1
+                deck.node.stop()
+                deck.fade = 1
+                deck.applyVolume()
+            }
+            d.startFrame = 0
+            self.clock.position = 0
+        }
+        if wasPlaying, d.file != nil, fadeEnabled {
+            ramp(d, to: 0, over: 0.12) { finish() }
+        } else {
+            cancelRamp()
+            finish()
+        }
         updateNowPlayingInfo()
     }
 
@@ -3147,6 +3194,37 @@ extension MusicPlayer {
         }
     }
 
+    /// Finds songs that look like copies of each other, matching on title + artist (case ignored) and
+    /// a duration within 2 seconds. Skips songs with blank title or artist so near-empty tags don't flood
+    /// the list. Returns groups sorted by title. Each group has two or more tracks.
+    func findDuplicates() -> [DuplicateGroup] {
+        var buckets: [String: [MusicTrack]] = [:]
+        for t in tracks where !t.temporary {
+            let title = t.title.trimmingCharacters(in: .whitespaces).lowercased()
+            let artist = t.artist.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !title.isEmpty, !artist.isEmpty else { continue }
+            let roundedDuration = Int((t.duration / 2).rounded()) * 2   // nearest 2 seconds
+            let key = "\(title)|\(artist)|\(roundedDuration)"
+            buckets[key, default: []].append(t)
+        }
+        var groups: [DuplicateGroup] = []
+        for (_, bucketTracks) in buckets where bucketTracks.count > 1 {
+            // Group by distinct file path so the same file added twice isn't treated as "many" dupes.
+            var byPath: [String: MusicTrack] = [:]
+            for t in bucketTracks { byPath[t.url.path] = t }
+            let distinct = Array(byPath.values)
+            guard distinct.count > 1 else { continue }
+            let first = distinct[0]
+            groups.append(DuplicateGroup(title: first.title, artist: first.artist, tracks: distinct))
+        }
+        return groups.sorted {
+            if $0.title.localizedStandardCompare($1.title) != .orderedSame {
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+            return $0.artist.localizedStandardCompare($1.artist) == .orderedAscending
+        }
+    }
+
     func removeMissing() {
         let gone = Set(tracks.filter { !FileManager.default.fileExists(atPath: $0.url.path) }.map(\.id))
         remove(gone)
@@ -3356,38 +3434,81 @@ extension MusicPlayer {
 
     func savePlaylistFile() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText]
+        panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText,
+                                     UTType(filenameExtension: "pls") ?? .plainText]
         panel.nameFieldStringValue = (playlists.first(where: { $0.id == activePlaylistID })?.name ?? "Mizzle playlist") + ".m3u"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let songs = tracks.filter { !$0.temporary }
+        let text = url.pathExtension.lowercased() == "pls" ? plsText(for: songs) : m3uText(for: songs)
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            errorText = "Could not save the playlist."
+        }
+    }
+
+    /// Builds an Extended M3U playlist: the common format, with title and length comment lines.
+    fileprivate func m3uText(for songs: [MusicTrack]) -> String {
         var lines = ["#EXTM3U"]
-        for t in tracks where !t.temporary {
+        for t in songs {
             let label = t.artist.isEmpty ? t.title : "\(t.artist) - \(t.title)"
             lines.append("#EXTINF:\(t.duration.isFinite ? Int(max(0, t.duration)) : 0),\(label)")
             lines.append(t.url.path)
         }
-        do {
-            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
-        } catch {
-            errorText = "Could not save the playlist."
+        return lines.joined(separator: "\n")
+    }
+
+    /// Builds a PLS playlist (Winamp-style). Older but still accepted by most players.
+    fileprivate func plsText(for songs: [MusicTrack]) -> String {
+        var lines = ["[playlist]"]
+        for (i, t) in songs.enumerated() {
+            let n = i + 1
+            let label = t.artist.isEmpty ? t.title : "\(t.artist) - \(t.title)"
+            lines.append("File\(n)=\(t.url.path)")
+            lines.append("Title\(n)=\(label)")
+            lines.append("Length\(n)=\(t.duration.isFinite ? Int(max(0, t.duration)) : -1)")
         }
+        lines.append("NumberOfEntries=\(songs.count)")
+        lines.append("Version=2")
+        return lines.joined(separator: "\n")
     }
 
     func openPlaylistFile() {
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText,
-                                     UTType(filenameExtension: "m3u8") ?? .plainText]
+                                     UTType(filenameExtension: "m3u8") ?? .plainText,
+                                     UTType(filenameExtension: "pls") ?? .plainText]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url,
               let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         let base = url.deletingLastPathComponent()
+        let urls = url.pathExtension.lowercased() == "pls"
+            ? parsePLS(text, relativeTo: base)
+            : parseM3U(text, relativeTo: base)
+        add(urls)
+    }
+
+    fileprivate func parseM3U(_ text: String, relativeTo base: URL) -> [URL] {
         var urls: [URL] = []
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#") else { continue }
             urls.append(line.hasPrefix("/") ? URL(fileURLWithPath: line) : base.appendingPathComponent(line))
         }
-        add(urls)
+        return urls
+    }
+
+    fileprivate func parsePLS(_ text: String, relativeTo base: URL) -> [URL] {
+        var urls: [URL] = []
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.lowercased().hasPrefix("file"), let equals = line.firstIndex(of: "=") else { continue }
+            let value = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            urls.append(value.hasPrefix("/") ? URL(fileURLWithPath: value) : base.appendingPathComponent(value))
+        }
+        return urls
     }
 
     // MARK: Watched folders
@@ -5779,6 +5900,123 @@ struct MusicInlineTagPanel: View {
     }
 }
 
+struct MusicDuplicatesView: View {
+    @ObservedObject var player: MusicPlayer
+    var close: () -> Void
+    @ViewState private var groups: [DuplicateGroup] = []
+    @ViewState private var toRemove: Set<UUID> = []
+    @ViewState private var loading = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Duplicates").font(.headline)
+                Spacer()
+                if !loading {
+                    Text(groups.isEmpty ? "No duplicates found" : "\(groups.count) group\(groups.count == 1 ? "" : "s"), \(groups.reduce(0) { $0 + $1.tracks.count }) song\(groups.reduce(0) { $0 + $1.tracks.count } == 1 ? "" : "s")")
+                        .foregroundStyle(.secondary).font(.subheadline)
+                }
+            }
+            .padding(14)
+            Divider()
+            if loading {
+                Spacer()
+                ProgressView("Looking for duplicates\u{2026}")
+                Spacer()
+            } else if groups.isEmpty {
+                Spacer()
+                Text("No duplicates found.").foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                List {
+                    ForEach(groups) { group in
+                        Section {
+                            ForEach(group.tracks) { track in
+                                HStack(spacing: 8) {
+                                    Toggle("", isOn: Binding(
+                                        get: { toRemove.contains(track.id) },
+                                        set: { on in if on { toRemove.insert(track.id) } else { toRemove.remove(track.id) } }
+                                    )).labelsHidden()
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(track.url.lastPathComponent).lineLimit(1)
+                                        HStack(spacing: 10) {
+                                            Text(track.format).font(.caption2).foregroundStyle(.secondary)
+                                            Text(musicTime(track.duration)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                            Text(track.url.deletingLastPathComponent().path).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button {
+                                        NSWorkspace.shared.selectFile(track.url.path, inFileViewerRootedAtPath: "")
+                                    } label: { Image(systemName: "folder") }.buttonStyle(.borderless).help("Reveal in Finder")
+                                }
+                            }
+                        } header: {
+                            HStack(spacing: 6) {
+                                Text(group.title).font(.callout.weight(.semibold))
+                                Text("\u{00B7}").foregroundStyle(.secondary)
+                                Text(group.artist).font(.callout).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Keep newest") {
+                                    // Tick all except the one at the "newest" file path (by its added date if known, otherwise first in list).
+                                    let sorted = group.tracks.sorted { a, b in
+                                        let ad = player.addedDate(a), bd = player.addedDate(b)
+                                        return ad > bd
+                                    }
+                                    let keep = sorted.first?.id
+                                    for t in group.tracks where t.id != keep { toRemove.insert(t.id) }
+                                }
+                                .font(.caption).buttonStyle(.borderless)
+                                Button("Keep largest file") {
+                                    let sorted = group.tracks.sorted { a, b in
+                                        (fileSize(a.url.path) ?? 0) > (fileSize(b.url.path) ?? 0)
+                                    }
+                                    let keep = sorted.first?.id
+                                    for t in group.tracks where t.id != keep { toRemove.insert(t.id) }
+                                }
+                                .font(.caption).buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+            Divider()
+            HStack {
+                Text("Matches songs with the same title and artist whose length is within 2 seconds. Tick the copies you want to remove; files on disk are not deleted, only removed from the library.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Remove \(toRemove.count) from library") {
+                    player.remove(toRemove)
+                    toRemove.removeAll()
+                    reload()
+                }
+                .disabled(toRemove.isEmpty)
+                Button("Done") { close() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
+        }
+        .frame(minWidth: 720, minHeight: 500)
+        .onAppear { reload() }
+    }
+
+    private func reload() {
+        loading = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = player.findDuplicates()
+            DispatchQueue.main.async {
+                groups = found
+                loading = false
+            }
+        }
+    }
+
+    private func fileSize(_ path: String) -> Int64? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attrs?[.size] as? NSNumber)?.int64Value
+    }
+}
+
 struct MusicScanProblemsView: View {
     @ObservedObject var player: MusicPlayer
     var close: () -> Void
@@ -6369,6 +6607,7 @@ struct MusicPlaylistView: View {
     @ViewState private var showTagFailures = false
     @ViewState private var showScanProblems = false
     @ViewState private var showInlineEditor = false
+    @ViewState private var showDuplicates = false
     @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums
     @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist
     @ViewState private var openAlbum: String?
@@ -6560,6 +6799,9 @@ struct MusicPlaylistView: View {
             .sheet(isPresented: $showScanProblems) {
                 MusicScanProblemsView(player: player) { showScanProblems = false }
             }
+            .sheet(isPresented: $showDuplicates) {
+                MusicDuplicatesView(player: player) { showDuplicates = false }
+            }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
                 var urls: [URL] = []
                 let group = DispatchGroup()
@@ -6728,6 +6970,7 @@ struct MusicPlaylistView: View {
             Menu {
                 Button("Shuffle the order") { player.shuffleOrder() }
                 Button("Remove duplicates") { player.removeDuplicates() }
+                Button("Find duplicates\u{2026}") { showDuplicates = true }
                 Button("Remove missing files") { player.removeMissing() }
                 Button("Reload tags from files") { player.reloadTags() }
                 Button("Show songs with tag problems\u{2026}") { showTagFailures = true }
@@ -7668,6 +7911,8 @@ struct MusicOptionsView: View {
                 Toggle("Mono (both ears hear the same)", isOn: $player.mono)
                 Toggle("Even out loud and quiet songs", isOn: $player.levelling)
                     .help("Uses the song's ReplayGain tag when it has one (MP3 and M4A), otherwise measures the loudness as the song starts, and turns it up or down a little.")
+                Toggle("Fade in and out when starting, stopping, pausing and resuming", isOn: $player.fadeEnabled)
+                    .help("A short ramp so playback doesn't click or cut off mid-note. Turn off if you want instant transitions.")
                 Toggle("Shuffle avoids the same artist twice in a row", isOn: $player.shuffleSpread)
             }
             Section("Look") {

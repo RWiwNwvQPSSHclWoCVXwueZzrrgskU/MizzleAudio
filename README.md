@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.6
+## Mizzle Audio 1.2.7
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,12 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.7
+
+- Short fades in and out when starting, stopping, pausing and resuming so there's no click or sudden level. An **Options > Sound** toggle turns it off if you want instant transitions.
+- **Tidy > Find duplicates** opens a sheet listing songs that share the same title, artist and a close length. Tick the copies to drop (the files on disk are not deleted). Per-group "Keep newest" and "Keep largest file" buttons save you ticking.
+- Save and open .pls playlist files alongside .m3u.
 
 ### What's new in 1.2.6
 
