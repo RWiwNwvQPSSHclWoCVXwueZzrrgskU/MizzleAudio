@@ -1,4 +1,4 @@
-## Mizzle Audio 1.2.4
+## Mizzle Audio 1.2.5
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -61,6 +61,10 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.2.5
+
+- **Exclusive audio (bit-perfect)** in Options > Sound. Sends music straight to the chosen output at the song's own sample rate, bypassing the Mac's mixer. Other apps can't make a sound through the same output while it's on.
 
 ### What's new in 1.2.4
 

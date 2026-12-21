@@ -11,7 +11,7 @@ APP_NAME="Mizzle Audio"
 EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
 SOURCES=(main.swift Music.swift)
-VERSION="1.2.4"
+VERSION="1.2.5"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -75,7 +75,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>
