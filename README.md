@@ -1,4 +1,4 @@
-## Mizzle Audio 1.3
+## Mizzle Audio 1.4
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -18,6 +18,26 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 - A **mini player** with no title bar (drag it by the top strip; a close button appears when you point at it).
   It can stay on top, shows the songs coming up, and has a shortcut from any app (**⌃⌥⌘I**).
 - Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.
+
+### Locking the library
+
+- When your music and covers are loaded, click the **padlock** on the Library tab. The library and every
+  playlist become **play only**: nothing can be added, dropped in, removed, moved or renamed, no playlists can be made,
+  and tags and covers can't be changed.
+- It **stays locked** when you quit and reopen. Unlocking asks first. To make or edit a playlist, unlock.
+- **Still working:** playing any playlist, Up next, star ratings and play counts. You can sort a locked list
+  to look at it; the saved order comes back.
+- Watched folders wait. New songs are added after you unlock.
+- The lock only works inside Mizzle Audio. Finder and other apps can still change your files, so keep a backup.
+
+### Party mode
+
+- Click the **party popper** at the top, choose a password, and your **album covers fill the screen**. The menus, the Dock
+  and the rest of the player are out of reach.
+- People can pick albums and songs, line songs up for later, search, pause, skip and change the volume. Nothing else.
+- Left alone for a minute and a half, it becomes a **screensaver** of your covers with the song that is playing.
+- The padlock at the bottom right and your password end it. If you forget the password, this Mac's own password or
+  Touch ID works too. The password isn't saved anywhere; you choose one each time.
 
 ### Tags
 
@@ -67,6 +87,12 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.4
+
+- **Lock the library:** a padlock on the Library tab makes everything play only, so nothing can be added, removed
+  or edited by accident. Playing your playlists and star ratings still work.
+- **Party mode:** your album covers in full screen, locked with a password, so guests can only choose music.
 
 ### What's new in 1.3
 

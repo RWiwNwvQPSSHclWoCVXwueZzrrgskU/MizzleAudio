@@ -441,7 +441,7 @@ final class MusicArtworkCache: ObservableObject {
     /// Each album is given as its songs; the first of its first three songs that has a cover is used.
     /// Albums whose cover is already saved are skipped. Progress shows in the bottom bar.
     func fetchAllCovers(_ albums: [[URL]]) {
-        guard fetchAllTask == nil, !albums.isEmpty else { return }
+        guard fetchAllTask == nil, !albums.isEmpty, !LibraryLock.isOn else { return }
         let status = MusicLoadStatus.shared
         status.coverPercent = 0
         fetchingAll = true
@@ -511,6 +511,7 @@ final class MusicArtworkCache: ObservableObject {
 
     /// Deletes the saved covers. They are made again the next time the album wall is opened.
     func clearSavedCovers() {
+        guard !LibraryLock.isOn else { return }
         try? FileManager.default.removeItem(at: MusicArtworkCache.coverFolder)
         coverCache.removeAllObjects()
         coverJPEG.removeAll()
@@ -589,6 +590,20 @@ final class MusicArtworkCache: ObservableObject {
         source.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
         out.unlockFocus()
         return out
+    }
+}
+
+/// The library lock's saved settings, and the parts of it that don't depend on the player.
+enum LibraryLock {
+    static let key = "musicLibraryLocked"
+    static let message = "The library is locked. Click Locked on the Library tab to unlock it."
+    static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    /// Puts items back in their saved order. Anything saved but not here any more is made again.
+    static func restored<T>(_ items: [T], path: (T) -> String, saved: [String], make: (String) -> T) -> [T] {
+        var pool: [String: [T]] = [:]
+        for item in items.reversed() { pool[path(item), default: []].append(item) }
+        return saved.map { p in pool[p]?.popLast() ?? make(p) }
     }
 }
 
@@ -885,6 +900,8 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var activePlaylistID: UUID?
     @Published private(set) var queue: [MusicTrack] = []
     @Published private(set) var libraryHidden = false
+    /// While true the library is play only: see "Locking the library".
+    @Published private(set) var libraryLocked = UserDefaults.standard.bool(forKey: LibraryLock.key)
     @Published private(set) var vaultLocked = false { didSet { updateNowPlayingInfo() } }
 
     @Published private(set) var nowPlaying: MusicTrack? { didSet { noteShuffleHistory() } }
@@ -2500,6 +2517,7 @@ extension MusicPlayer {
     /// Tidy > Reload tags from files. Walks the library in small chunks so the window stays smooth
     /// even on a very large archive, and skips files that the tag reader hangs on.
     func reloadTags() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         tagReadFailures.removeAll()
         reloadRemainingIDs = tracks.map(\.id)
@@ -2688,6 +2706,7 @@ extension MusicPlayer {
     /// Walks every folder the person has added again, so files that were missed the first time (or added since) come in.
     /// Any files already in the library are skipped by addPaths, so this is safe to run as often as you like.
     func rescanSourceFolders() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         scanProblems.removeAll()
         let urls = scanRoots.map { URL(fileURLWithPath: $0) }
@@ -2822,6 +2841,7 @@ extension MusicPlayer {
 
     /// Changes how a song is shown in Mizzle. Pass nil for `artwork` to keep it, or `clearArt` to drop an edited cover.
     func editTags(for id: UUID, title: String, artist: String, album: String, artwork: Data?, clearArt: Bool) {
+        guard !stopped(libraryLocked) else { return }
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return }
         let path = tracks[i].url.path
         var e = edits[path] ?? TrackEdit()
@@ -2855,6 +2875,7 @@ extension MusicPlayer {
 
     /// Tidy > Undo last tag save.
     func undoTagSave() {
+        guard !stopped(libraryLocked) else { return }
         let list = undoableSave
         guard !list.isEmpty else { return }
         undoableSave = []
@@ -2874,6 +2895,7 @@ extension MusicPlayer {
 
     /// Goes back to what the song file says.
     func revertTags(for id: UUID) {
+        guard !stopped(libraryLocked) else { return }
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return }
         let url = tracks[i].url
         edits[url.path] = nil
@@ -3039,6 +3061,7 @@ extension MusicPlayer {
     }()
 
     func chooseFiles() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -3051,6 +3074,7 @@ extension MusicPlayer {
     }
 
     func chooseFolder() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -3062,6 +3086,7 @@ extension MusicPlayer {
     }
 
     func add(_ urls: [URL], autoplay: Bool = true) {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         // Folders are looked through in the background, with a count in the bottom bar.
         if urls.contains(where: { $0.hasDirectoryPath || (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }) {
@@ -3073,6 +3098,7 @@ extension MusicPlayer {
     }
 
     fileprivate func finishAdding(_ found: [URL], autoplay: Bool) {
+        guard !libraryLocked else { return }
         guard !libraryHidden else { return }
         guard !found.isEmpty else {
             if autoplay { errorText = "No playable audio files were found." }
@@ -3103,10 +3129,44 @@ extension MusicPlayer {
         return t
     }
 
+    // MARK: Locking the library
+
+    /// Locking has to wait while songs are being looked for, so a half-finished load isn't locked in.
+    /// Returns false if it has to wait.
+    func lockLibrary() -> Bool {
+        guard scansRunning == 0, !libraryHidden else { return false }
+        guard !libraryLocked else { return true }
+        syncActivePaths()
+        UserDefaults.standard.set(true, forKey: LibraryLock.key)
+        libraryLocked = true
+        scheduleSave()
+        return true
+    }
+
+    func unlockLibrary() {
+        guard libraryLocked, !libraryHidden else { return }
+        if let list = playlists.first(where: { $0.id == activePlaylistID }) {
+            // It may have been sorted while it was locked. That was only for looking at, so go back to the saved order.
+            let extra = tracks.filter { $0.temporary }
+            let songs = tracks.filter { !$0.temporary }
+            tracks = LibraryLock.restored(songs, path: { $0.url.path }, saved: list.paths,
+                                          make: { makeTrack(path: $0, checkExists: false) }) + extra
+            invalidatePreload()
+        }
+        UserDefaults.standard.set(false, forKey: LibraryLock.key)
+        libraryLocked = false
+    }
+
+    /// True, with a message on the Player tab, when the lock should stop a change.
+    fileprivate func stopped(_ locked: Bool) -> Bool {
+        if locked { errorText = LibraryLock.message }
+        return locked
+    }
+
     // MARK: Editing the playlist
 
     func remove(_ ids: Set<UUID>) {
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty, !stopped(libraryLocked) else { return }
         if let c = nowPlaying?.id, ids.contains(c), !queue.contains(where: { $0.id == c }) {
             stopPlayback()
             decks[active].file = nil
@@ -3119,6 +3179,7 @@ extension MusicPlayer {
     }
 
     func move(from source: IndexSet, to destination: Int) {
+        guard !stopped(libraryLocked) else { return }
         var copy = tracks
         copy.move(fromOffsets: source, toOffset: destination)
         tracks = copy
@@ -3126,11 +3187,13 @@ extension MusicPlayer {
     }
 
     func moveToTop(_ ids: Set<UUID>) {
+        guard !stopped(libraryLocked) else { return }
         tracks = tracks.filter { ids.contains($0.id) } + tracks.filter { !ids.contains($0.id) }
         invalidatePreload()
     }
 
     func moveToBottom(_ ids: Set<UUID>) {
+        guard !stopped(libraryLocked) else { return }
         tracks = tracks.filter { !ids.contains($0.id) } + tracks.filter { ids.contains($0.id) }
         invalidatePreload()
     }
@@ -3219,11 +3282,13 @@ extension MusicPlayer {
     }
 
     func shuffleOrder() {
+        guard !stopped(libraryLocked) else { return }
         tracks = tracks.shuffled()
         invalidatePreload()
     }
 
     func removeDuplicates() {
+        guard !stopped(libraryLocked) else { return }
         var seen = Set<String>()
         tracks = tracks.filter { track in
             if track.id == nowPlaying?.id { seen.insert(track.url.path); return true }
@@ -3263,11 +3328,13 @@ extension MusicPlayer {
     }
 
     func removeMissing() {
+        guard !stopped(libraryLocked) else { return }
         let gone = Set(tracks.filter { !FileManager.default.fileExists(atPath: $0.url.path) }.map(\.id))
         remove(gone)
     }
 
     func clearAll() {
+        guard !stopped(libraryLocked) else { return }
         stopPlayback()
         decks[active].file = nil
         nowPlaying = nil
@@ -3349,6 +3416,7 @@ extension MusicPlayer {
     // MARK: Several playlists
 
     func newPlaylist(named name: String) {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         syncActivePaths()
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3359,6 +3427,7 @@ extension MusicPlayer {
 
     /// Keeps a copy of the playlist you are looking at, under a new name.
     func duplicateActivePlaylist(named name: String) {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         syncActivePaths()
         guard let id = activePlaylistID, let source = playlists.first(where: { $0.id == id }) else { return }
@@ -3370,6 +3439,7 @@ extension MusicPlayer {
 
     /// Makes a new playlist from every song in a folder, named after the folder.
     func newPlaylistFromFolder() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -3387,13 +3457,13 @@ extension MusicPlayer {
 
     func renamePlaylist(_ id: UUID, to name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let i = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard !clean.isEmpty, !stopped(libraryLocked), let i = playlists.firstIndex(where: { $0.id == id }) else { return }
         playlists[i].name = clean
         scheduleSave()
     }
 
     func deletePlaylist(_ id: UUID) {
-        guard playlists.count > 1, let i = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard playlists.count > 1, !stopped(libraryLocked), let i = playlists.firstIndex(where: { $0.id == id }) else { return }
         let wasActive = id == activePlaylistID
         playlists.remove(at: i)
         if wasActive, let first = playlists.first {
@@ -3403,7 +3473,10 @@ extension MusicPlayer {
         scheduleSave()
     }
 
+    /// Every save of a playlist's songs goes through here, so while the library is locked no playlist can be saved differently
+    /// whatever happens on screen.
     fileprivate func syncActivePaths() {
+        guard !libraryLocked else { return }
         guard let id = activePlaylistID, let i = playlists.firstIndex(where: { $0.id == id }) else { return }
         playlists[i].paths = tracks.filter { !$0.temporary }.map { $0.url.path }
     }
@@ -3430,6 +3503,7 @@ extension MusicPlayer {
     }
 
     func copyTracks(_ ids: Set<UUID>, toPlaylist id: UUID) {
+        guard !stopped(libraryLocked) else { return }
         let paths = tracks.filter { ids.contains($0.id) && !$0.temporary }.map { $0.url.path }
         addPaths(paths, toPlaylist: id)
     }
@@ -3439,6 +3513,7 @@ extension MusicPlayer {
         if id == nil || id == activePlaylistID || !playlists.contains(where: { $0.id == id }) {
             add(paths.map { URL(fileURLWithPath: $0) }, autoplay: false)
         } else if let i = playlists.firstIndex(where: { $0.id == id }) {
+            guard !stopped(libraryLocked) else { return }
             let existing = Set(playlists[i].paths)
             playlists[i].paths += paths.filter { !existing.contains($0) }
             scheduleSave()
@@ -3516,6 +3591,7 @@ extension MusicPlayer {
     }
 
     func openPlaylistFile() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText,
@@ -3556,6 +3632,7 @@ extension MusicPlayer {
     // MARK: Watched folders
 
     func addWatchedFolder() {
+        guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -3566,7 +3643,7 @@ extension MusicPlayer {
         guard !watched.contains(where: { $0.path == folder.path }) else { return }
         let playlistID = activePlaylistID
         findSongs(in: [folder]) { [weak self] files in
-            guard let self, !self.watched.contains(where: { $0.path == folder.path }) else { return }
+            guard let self, !self.libraryLocked, !self.watched.contains(where: { $0.path == folder.path }) else { return }
             self.watched.append(WatchedFolder(path: folder.path, playlistID: playlistID, seen: files.map(\.path)))
             self.addPaths(files.map(\.path), toPlaylist: playlistID)
             self.startWatching()
@@ -3574,6 +3651,7 @@ extension MusicPlayer {
     }
 
     func stopWatching(_ path: String) {
+        guard !stopped(libraryLocked) else { return }
         watched.removeAll { $0.path == path }
     }
 
@@ -3582,8 +3660,9 @@ extension MusicPlayer {
         watchTimer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in self?.scanWatched() }
     }
 
+    /// Does nothing while the library is locked or a party is on; new songs are found and added afterwards.
     func scanWatched() {
-        guard !libraryHidden, !watched.isEmpty else { return }
+        guard !libraryHidden, !libraryLocked, !PartyMode.shared.isOn, !watched.isEmpty else { return }
         let folders = watched
         DispatchQueue.global(qos: .utility).async {
             var results: [(String, [URL])] = []
@@ -3595,6 +3674,7 @@ extension MusicPlayer {
             guard !results.isEmpty else { return }
             DispatchQueue.main.async {
                 let player = MusicPlayer.shared
+                guard !player.libraryLocked, !PartyMode.shared.isOn else { return }
                 for (path, fresh) in results {
                     guard let i = player.watched.firstIndex(where: { $0.path == path }) else { continue }
                     player.watched[i].seen += fresh.map(\.path)
@@ -3857,6 +3937,7 @@ final class MusicWindowController: NSObject {
     }
 
     func show() {
+        guard !PartyMode.shared.isOn else { return }
         if panel == nil {
             let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 700, height: 640),
                             styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -3887,6 +3968,7 @@ final class MiniPlayerController: NSObject {
     }
 
     func show() {
+        guard !PartyMode.shared.isOn else { return }
         if panel == nil {
             let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: MiniPlayerView.side, height: MiniPlayerView.side),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow, .fullSizeContentView],
@@ -4030,6 +4112,7 @@ struct MusicPlayerPanel: View {
     @ObservedObject var player: MusicPlayer
     @ViewState private var tab = 0
     @ViewState private var showGoTo = false
+    @ViewState private var showParty = false
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
 
@@ -4050,6 +4133,10 @@ struct MusicPlayerPanel: View {
                 .labelsHidden()
                 Button("Mini player") { MiniPlayerController.shared.toggle() }
                     .help("Show or hide the small always-on-top player (\(QuickMiniHotKey.label))")
+                Button { showParty = true } label: { Image(systemName: "party.popper") }
+                    .help("Party mode: album covers in full screen, locked with a password")
+                    .disabled(player.tracks.isEmpty || player.libraryHidden || player.privacyMasked)
+                    .sheet(isPresented: $showParty) { PartyStartView { showParty = false } }
                 Button { showGoTo = true } label: { Image(systemName: "magnifyingglass") }
                     .help("Go to song (\u{2325}\u{2318}G)")
                     .disabled(player.libraryHidden || (player.privacyMasked && player.vaultLocked))
@@ -5565,7 +5652,7 @@ final class TagEditModel: ObservableObject {
     }
 
     var canSave: Bool {
-        if loading || saving != nil { return false }
+        if loading || saving != nil || player.libraryLocked { return false }
         if case .keep = coverChange {} else { return true }
         return !touched.isEmpty || numberSongs || !added.isEmpty || extras != firstExtras || (hasKeptEdits && !writable.isEmpty)
     }
@@ -5694,6 +5781,7 @@ final class TagEditModel: ObservableObject {
 
     /// Saves the changed fields, and what the file names say when a pattern is given. `done` runs if every song was saved.
     func save(pattern: NamePattern?, underscores: Bool, fixes: [TagFixRow] = [], done: @escaping () -> Void) {
+        guard !player.libraryLocked else { problems = [LibraryLock.message]; return }
         var jobs: [(track: MusicTrack, changes: SongTags.Changes)] = []
         problems = []
         for (i, t) in tracks.enumerated() {
@@ -6039,7 +6127,7 @@ struct MusicDuplicatesView: View {
                     toRemove.removeAll()
                     reload()
                 }
-                .disabled(toRemove.isEmpty)
+                .disabled(toRemove.isEmpty || player.libraryLocked)
                 Button("Done") { close() }.keyboardShortcut(.defaultAction)
             }
             .padding(14)
@@ -6656,6 +6744,8 @@ struct MusicPlaylistView: View {
     @ViewState private var memo = MusicViewMemo()
     @ViewState private var selection = Set<UUID>()
     @ViewState private var showClearAll = false
+    @ViewState private var showUnlock = false
+    @ViewState private var showLockWait = false
     @ViewState private var filter = ""
     @ViewState private var ascending = true
     @ViewState private var groupBy = 0
@@ -6803,6 +6893,7 @@ struct MusicPlaylistView: View {
 
     /// Opens the tag editor for these songs, in the order they are listed.
     private func editTags(_ ids: Set<UUID>) {
+        guard !player.libraryLocked else { return }
         let songs = shown.filter { ids.contains($0.id) && !$0.missing && !$0.temporary }
         if !songs.isEmpty { editing = TagEditRequest(tracks: songs) }
     }
@@ -6836,7 +6927,7 @@ struct MusicPlaylistView: View {
                             Divider()
                             list
                         }
-                        if showInlineEditor {
+                        if showInlineEditor && !player.libraryLocked {
                             Divider()
                             MusicInlineTagPanel(player: player, tracks: shown.filter { selection.contains($0.id) })
                                 .id(selectionFingerprint)
@@ -6863,7 +6954,8 @@ struct MusicPlaylistView: View {
                     MusicDuplicatesView(player: player) { tidySheet = nil }
                 }
             }
-            .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            .onDrop(of: player.libraryLocked ? [] : [UTType.fileURL], isTargeted: nil) { providers in
+                guard !player.libraryLocked else { return false }
                 var urls: [URL] = []
                 let group = DispatchGroup()
                 for provider in providers {
@@ -6897,11 +6989,15 @@ struct MusicPlaylistView: View {
                 }
                 Divider()
                 Button("New playlist\u{2026}") { nameDraft = ""; showNew = true }
+                    .disabled(player.libraryLocked)
                 Button("New playlist from a folder\u{2026}") { player.newPlaylistFromFolder(); selection = [] }
+                    .disabled(player.libraryLocked)
                 Button("Save a copy of this playlist\u{2026}") { nameDraft = activeName + " copy"; showCopy = true }
+                    .disabled(player.libraryLocked)
                 Button("Rename this playlist\u{2026}") { nameDraft = activeName; showRename = true }
+                    .disabled(player.libraryLocked)
                 Button("Delete this playlist\u{2026}", role: .destructive) { showDelete = true }
-                    .disabled(player.playlists.count < 2)
+                    .disabled(player.playlists.count < 2 || player.libraryLocked)
             } label: {
                 Label(activeName, systemImage: "music.note.list")
             }
@@ -6936,6 +7032,7 @@ struct MusicPlaylistView: View {
             .labelsHidden()
             .frame(width: 80)
             .help("List or album covers")
+            lockButton
             Spacer()
             if viewMode == 1 {
                 Picker("Sort albums", selection: $albumSort) {
@@ -6982,6 +7079,35 @@ struct MusicPlaylistView: View {
         }
     }
 
+    private var lockButton: some View {
+        Button {
+            if player.libraryLocked { showUnlock = true } else if player.lockLibrary() { selection = [] } else { showLockWait = true }
+        } label: {
+            if player.libraryLocked {
+                Label("Locked", systemImage: "lock.fill")
+            } else {
+                Image(systemName: "lock.open")
+            }
+        }
+        .fixedSize()
+        .tint(player.libraryLocked ? Color.orange : nil)
+        .disabled(!player.libraryLocked && player.tracks.isEmpty)
+        .help(player.libraryLocked
+              ? "The library is locked: play only. Click to unlock."
+              : "Lock the library, so nothing can be added, removed or edited by accident. Playing, playlists and ratings still work.")
+        .alert("Unlock the library?", isPresented: $showUnlock) {
+            Button("Unlock", role: .destructive) { player.unlockLibrary(); selection = [] }
+            Button("Keep it locked", role: .cancel) {}
+        } message: {
+            Text("Songs and playlists can then be added, removed and edited again.")
+        }
+        .background(Color.clear.alert("Songs are still being added", isPresented: $showLockWait) {
+            Button("OK") {}
+        } message: {
+            Text("Lock the library when that has finished.")
+        })
+    }
+
     private var browseBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
@@ -7010,6 +7136,7 @@ struct MusicPlaylistView: View {
                 Label("Add", systemImage: "plus")
             }
             .fixedSize()
+            .disabled(player.libraryLocked)
             TextField("Filter", text: $filter)
                 .textFieldStyle(.roundedBorder)
             Toggle(isOn: $showInlineEditor) {
@@ -7017,6 +7144,7 @@ struct MusicPlaylistView: View {
             }
             .toggleStyle(.button)
             .fixedSize()
+            .disabled(player.libraryLocked)
             .help("Show the tag editor beside the list")
             Menu {
                 ForEach(MusicSortKey.allCases) { key in
@@ -7030,23 +7158,28 @@ struct MusicPlaylistView: View {
             .fixedSize()
             Menu {
                 Button("Shuffle the order") { player.shuffleOrder() }
+                    .disabled(player.libraryLocked)
                 Button("Remove duplicates") { player.removeDuplicates() }
+                    .disabled(player.libraryLocked)
                 Button("Find duplicates\u{2026}") { tidySheet = .duplicates }
                 Button("Remove missing files") { player.removeMissing() }
+                    .disabled(player.libraryLocked)
                 Button("Reload tags from files") { player.reloadTags() }
+                    .disabled(player.libraryLocked)
                 Button("Show songs with tag problems\u{2026}") { tidySheet = .tagFailures }
                     .disabled(player.tagReadFailures.isEmpty)
                 Button("Rescan source folders") { player.rescanSourceFolders() }
-                    .disabled(player.scanRoots.isEmpty)
+                    .disabled(player.scanRoots.isEmpty || player.libraryLocked)
                 Button("Show scan problems\u{2026}") { tidySheet = .scanProblems }
                     .disabled(player.scanProblems.isEmpty)
                 Button("Undo last tag save") { player.undoTagSave() }
-                    .disabled(player.undoableSave.isEmpty)
+                    .disabled(player.undoableSave.isEmpty || player.libraryLocked)
                 Divider()
                 Button("Save playlist as M3U\u{2026}") { player.savePlaylistFile(format: .m3u) }
                 Button("Save playlist as PLS\u{2026}") { player.savePlaylistFile(format: .pls) }
                 Divider()
                 Button("Clear playlist", role: .destructive) { player.clearAll(); selection = [] }
+                    .disabled(player.libraryLocked)
             } label: {
                 Label("Tidy", systemImage: "wand.and.stars")
             }
@@ -7087,6 +7220,7 @@ struct MusicPlaylistView: View {
                 Button("Play next") { player.playNext(targets(t)) }
                 Button("Add to queue") { player.enqueue(targets(t)) }
                 Button(targets(t).count > 1 ? "Edit tags of \(targets(t).count) songs\u{2026}" : "Edit tags\u{2026}") { editTags(targets(t)) }
+                    .disabled(player.libraryLocked)
                 Menu("Rate") {
                     ForEach(0...5, id: \.self) { n in
                         Button(n == 0 ? "No rating" : String(repeating: "\u{2605}", count: n)) {
@@ -7099,16 +7233,19 @@ struct MusicPlaylistView: View {
                         Button(p.name) { player.copyTracks(targets(t), toPlaylist: p.id) }
                     }
                 }
-                .disabled(player.playlists.count < 2)
+                .disabled(player.playlists.count < 2 || player.libraryLocked)
                 Divider()
                 Button("Move to top") { player.moveToTop(targets(t)) }
+                    .disabled(player.libraryLocked)
                 Button("Move to bottom") { player.moveToBottom(targets(t)) }
+                    .disabled(player.libraryLocked)
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([t.url]) }
                 Divider()
                 Button("Remove from playlist", role: .destructive) {
                     player.remove(targets(t))
                     selection = []
                 }
+                .disabled(player.libraryLocked)
             }
     }
 
@@ -7116,7 +7253,7 @@ struct MusicPlaylistView: View {
         let rows = shown
         return List(selection: $selection) {
             if groupBy == 0 || browse != .all {
-                ForEach(rows) { t in rowView(t, near: rows) }
+                ForEach(rows) { t in rowView(t, near: rows).moveDisabled(player.libraryLocked) }
                     .onMove { from, to in
                         if filter.isEmpty && browse == .all { player.move(from: from, to: to) }
                     }
@@ -7130,6 +7267,7 @@ struct MusicPlaylistView: View {
         }
         .listStyle(.inset)
         .onDeleteCommand {
+            guard !player.libraryLocked else { NSSound.beep(); return }
             player.remove(selection)
             selection = []
         }
@@ -7188,7 +7326,7 @@ struct MusicPlaylistView: View {
                     .frame(width: 140)
                     .help("Cover size")
                 Image(systemName: "square.grid.2x2").foregroundStyle(.secondary)
-                MusicCoverButtons(albums: { albums.map { $0.tracks.map(\.url) } }, empty: albums.isEmpty)
+                MusicCoverButtons(albums: { albums.map { $0.tracks.map(\.url) } }, empty: albums.isEmpty, locked: player.libraryLocked)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
@@ -7244,6 +7382,7 @@ struct MusicAlbumCover: View {
 struct MusicCoverButtons: View {
     let albums: () -> [[URL]]
     let empty: Bool
+    let locked: Bool
     @ObservedObject private var art = MusicArtworkCache.shared
 
     var body: some View {
@@ -7254,12 +7393,12 @@ struct MusicCoverButtons: View {
         } else {
             Button("Get all covers") { art.fetchAllCovers(albums()) }
                 .controlSize(.small)
-                .disabled(empty)
+                .disabled(empty || locked)
                 .help("Reads the cover of every album in this list and saves it on this Mac, so the whole wall shows its pictures straight away. Progress shows at the bottom.")
         }
         Button("Clear saved covers") { art.clearSavedCovers() }
             .controlSize(.small)
-            .disabled(art.fetchingAll)
+            .disabled(art.fetchingAll || locked)
             .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed.")
     }
 }
@@ -7290,6 +7429,7 @@ extension MusicPlaylistView {
             Button("Add to queue") { player.enqueue(ids) }
             Button("Show songs") { openAlbum = album.id }
             Button("Edit the album's tags\u{2026}") { editTags(ids) }
+                .disabled(player.libraryLocked)
             Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(album.tracks.map(\.url)) }
         }
@@ -7312,6 +7452,7 @@ extension MusicPlaylistView {
                         Button { player.playList(album.tracks.map(\.id).shuffled()) } label: { Label("Shuffle", systemImage: "shuffle") }
                         Button("Add to queue") { player.enqueue(Set(album.tracks.map(\.id))) }
                         Button("Edit tags\u{2026}") { editTags(Set(album.tracks.map(\.id))) }
+                            .disabled(player.libraryLocked)
                     }
                     .controlSize(.small)
                     .padding(.top, 2)
@@ -7325,6 +7466,7 @@ extension MusicPlaylistView {
             }
             .listStyle(.inset)
             .onDeleteCommand {
+                guard !player.libraryLocked else { NSSound.beep(); return }
                 player.remove(selection)
                 selection = []
             }
@@ -7371,14 +7513,14 @@ extension MusicPlaylistView {
             MusicLoadIndicator()
             VStack(alignment: .trailing, spacing: 6) {
                 Button("Clear all") { showClearAll = true }
-                    .disabled(player.tracks.isEmpty)
+                    .disabled(player.tracks.isEmpty || player.libraryLocked)
                     .controlSize(.small)
                     .help("Take every song out of this list. The music files themselves are not deleted.")
                 Button("Remove selected") {
                     player.remove(selection)
                     selection = []
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selection.isEmpty || player.libraryLocked)
                 .controlSize(.small)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -8032,11 +8174,15 @@ struct MusicOptionsView: View {
                         Image(systemName: "folder")
                         Text(w.path).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Button("Stop") { player.stopWatching(w.path) }
+                        Button("Stop") { player.stopWatching(w.path) }.disabled(player.libraryLocked)
                     }
                 }
+                if player.libraryLocked && !player.watched.isEmpty {
+                    Text("The library is locked, so new songs wait until you unlock it.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Button("Watch a folder\u{2026}") { player.addWatchedFolder() }
-                    .disabled(player.libraryHidden)
+                    .disabled(player.libraryHidden || player.libraryLocked)
             }
             Section("About") {
                 // The version comes from the app itself (set in build.sh), so it is always right.
@@ -8291,6 +8437,7 @@ final class MusicAboutWindow {
     private var window: NSWindow?
 
     func show(tab: Int) {
+        guard !PartyMode.shared.isOn else { return }
         UserDefaults.standard.set(tab, forKey: "musicAboutTab")
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
@@ -8354,6 +8501,16 @@ struct MusicAboutView: View {
                 "Track numbers in the list and the mini player, sorting by track number, and a Genre button that shows one genre's albums.",
                 "A mini player with no title bar: drag it by the top strip, and a close button appears when you point at it. It can stay on top and shows the songs coming up.",
                 "Media keys, a sleep timer, music alarms, and a choice of speakers or headphones.",
+            ])
+            section("Locking the library", [
+                "Click the padlock on the Library tab when your music is loaded. The library and every playlist become play only: nothing can be added, removed, moved or renamed, no playlists can be made, tags and covers can't be changed, and it stays locked after you quit.",
+                "Playing any playlist, Up next and star ratings still work. You can sort a locked list to look at it; the saved order comes back.",
+                "The lock only works inside Mizzle Audio. Finder and other apps can still change your files, so keep a backup.",
+            ])
+            section("Party mode", [
+                "Click the party popper at the top and choose a password. Your album covers fill the screen, and people can only pick music, pause, skip and change the volume.",
+                "Click an album to play it and see its songs. When nobody touches the mouse for a while, the covers turn into a screensaver.",
+                "To end it, click the padlock at the bottom right and type the password. If you forget it, this Mac's password or Touch ID works too.",
             ])
             section("Tags", [
                 "Edit tags shows and changes the tags in MP3 and M4A files, for one song, a selection or a whole album, and shows the tag version.",
@@ -8712,6 +8869,7 @@ enum SongTags {
     /// A new copy is written and checked first; only then does it take the old file's place.
     @discardableResult
     static func write(_ url: URL, _ changes: Changes, keepOld: Bool = true) throws -> Changes {
+        guard !LibraryLock.isOn else { throw FixError("the library is locked, so nothing was changed") }
         let fm = FileManager.default
         guard fm.isWritableFile(atPath: url.path) else { throw FixError("the file is locked or read-only") }
         let old = Bytes(try Data(contentsOf: url))

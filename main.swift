@@ -42,6 +42,11 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Party mode has to be unlocked before the app can quit.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        PartyMode.shared.isOn ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MusicPlayer.shared.shutdown()
     }
