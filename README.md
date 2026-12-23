@@ -1,4 +1,4 @@
-## Mizzle Audio 1.4
+## Mizzle Audio 1.4.1
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -87,6 +87,11 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.4.1
+
+- The padlock now sits on the right of the Library tab, next to the album order.
+- A tidier Library while it is locked: the buttons you can't use are hidden, and the padlock is no longer orange.
 
 ### What's new in 1.4
 

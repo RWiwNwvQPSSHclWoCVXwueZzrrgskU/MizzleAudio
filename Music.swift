@@ -7032,8 +7032,8 @@ struct MusicPlaylistView: View {
             .labelsHidden()
             .frame(width: 80)
             .help("List or album covers")
-            lockButton
             Spacer()
+            lockButton
             if viewMode == 1 {
                 Picker("Sort albums", selection: $albumSort) {
                     Text("Albums A\u{2013}Z").tag(0)
@@ -7090,7 +7090,7 @@ struct MusicPlaylistView: View {
             }
         }
         .fixedSize()
-        .tint(player.libraryLocked ? Color.orange : nil)
+        .tint(nil as Color?)          // plain, not the accent colour: it is a state more than an action
         .disabled(!player.libraryLocked && player.tracks.isEmpty)
         .help(player.libraryLocked
               ? "The library is locked: play only. Click to unlock."
@@ -7127,25 +7127,27 @@ struct MusicPlaylistView: View {
 
     private var toolbar: some View {
         HStack(spacing: 8) {
-            Menu {
-                Button("Add files\u{2026}") { player.chooseFiles() }
-                Button("Add folder\u{2026}") { player.chooseFolder() }
-                Divider()
-                Button("Open playlist file\u{2026}") { player.openPlaylistFile() }
-            } label: {
-                Label("Add", systemImage: "plus")
+            if !player.libraryLocked {
+                Menu {
+                    Button("Add files\u{2026}") { player.chooseFiles() }
+                    Button("Add folder\u{2026}") { player.chooseFolder() }
+                    Divider()
+                    Button("Open playlist file\u{2026}") { player.openPlaylistFile() }
+                } label: {
+                    Label("Add", systemImage: "plus")
+                }
+                .fixedSize()
             }
-            .fixedSize()
-            .disabled(player.libraryLocked)
             TextField("Filter", text: $filter)
                 .textFieldStyle(.roundedBorder)
-            Toggle(isOn: $showInlineEditor) {
-                Label("Edit", systemImage: "pencil.and.list.clipboard")
+            if !player.libraryLocked {
+                Toggle(isOn: $showInlineEditor) {
+                    Label("Edit", systemImage: "pencil.and.list.clipboard")
+                }
+                .toggleStyle(.button)
+                .fixedSize()
+                .help("Show the tag editor beside the list")
             }
-            .toggleStyle(.button)
-            .fixedSize()
-            .disabled(player.libraryLocked)
-            .help("Show the tag editor beside the list")
             Menu {
                 ForEach(MusicSortKey.allCases) { key in
                     Button("By \(key.rawValue.lowercased())") { player.sort(by: key, ascending: ascending) }
@@ -7390,16 +7392,18 @@ struct MusicCoverButtons: View {
             Button("Stop getting covers") { art.stopFetchingCovers() }
                 .controlSize(.small)
                 .help("Stops after the albums it is reading now. Covers already got are kept.")
-        } else {
+        } else if !locked {
             Button("Get all covers") { art.fetchAllCovers(albums()) }
                 .controlSize(.small)
-                .disabled(empty || locked)
+                .disabled(empty)
                 .help("Reads the cover of every album in this list and saves it on this Mac, so the whole wall shows its pictures straight away. Progress shows at the bottom.")
         }
-        Button("Clear saved covers") { art.clearSavedCovers() }
-            .controlSize(.small)
-            .disabled(art.fetchingAll || locked)
-            .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed.")
+        if !locked {
+            Button("Clear saved covers") { art.clearSavedCovers() }
+                .controlSize(.small)
+                .disabled(art.fetchingAll)
+                .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed.")
+        }
     }
 }
 
@@ -7512,16 +7516,18 @@ extension MusicPlaylistView {
             // Middle of the bar: progress while music is being added, then a green light.
             MusicLoadIndicator()
             VStack(alignment: .trailing, spacing: 6) {
-                Button("Clear all") { showClearAll = true }
-                    .disabled(player.tracks.isEmpty || player.libraryLocked)
+                if !player.libraryLocked {
+                    Button("Clear all") { showClearAll = true }
+                        .disabled(player.tracks.isEmpty)
+                        .controlSize(.small)
+                        .help("Take every song out of this list. The music files themselves are not deleted.")
+                    Button("Remove selected") {
+                        player.remove(selection)
+                        selection = []
+                    }
+                    .disabled(selection.isEmpty)
                     .controlSize(.small)
-                    .help("Take every song out of this list. The music files themselves are not deleted.")
-                Button("Remove selected") {
-                    player.remove(selection)
-                    selection = []
                 }
-                .disabled(selection.isEmpty || player.libraryLocked)
-                .controlSize(.small)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
