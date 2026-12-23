@@ -10,8 +10,8 @@ cd "$(dirname "$0")"
 APP_NAME="Mizzle Audio"
 EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
-SOURCES=(main.swift Music.swift Party.swift)
-VERSION="1.4.1"
+SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift)
+VERSION="1.6.2"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -75,7 +75,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>16</string>
+    <string>21</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>

@@ -24,8 +24,16 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshStatusItem() }
             .store(in: &bag)
+        // When a drive is connected, its songs can be played again. A moment later, once the Mac has it ready.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MusicPlayer.shared.recheckMissing() }
+        }
         MusicWindowController.shared.show()
         NSApp.activate(ignoringOtherApps: true)
+        if MusicLibraryFile.unreadable {
+            // After start-up has finished, so the window is there behind the question.
+            RunLoop.main.perform { MusicPlayer.shared.askAboutUnreadableLibrary() }
+        }
     }
 
     /// First launch only: copies the music settings (volume, equaliser, shuffle and so on) from the Mizzle app.

@@ -1,4 +1,4 @@
-## Mizzle Audio 1.4.1
+## Mizzle Audio 1.6.2
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -65,6 +65,46 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 - **Album wall** with smooth scrolling. **Get all covers** saves every album's cover on your Mac
   (in `~/Library/Caches/Mizzle Album Covers`), so the whole wall shows its pictures straight away.
 
+### Exclusive DAC access
+
+In Options → Sound, select a wired output by name, then turn on **Exclusive DAC access**.
+For USB headphones, look for USB beside the device name. The switch starts off at launch.
+If the device grants access, Mizzle shows the output and its verified process ID.
+Bluetooth and AirPlay are excluded. Availability depends on the device and driver.
+
+The selected device stays reserved when you pause or close the window. Other apps may
+play through another output, including the Mac's speakers. Switch off before changing
+outputs, or quit Mizzle to release the device. If another app stays silent, reselect the
+output in macOS Sound settings and restart playback in that app.
+
+Volume, EQ, effects and sample-rate conversion remain in the signal path. Exclusive
+access does not guarantee bit-perfect playback or automatic sample-rate matching.
+
+### Bit-perfect mode (experimental)
+
+**Lower the hardware volume before enabling.** This mode sends full digital level and bypasses
+Mizzle's volume and limiter. Use only with an independent volume control. Check the level before
+putting on headphones.
+
+1. Select your USB output by name in Options → Sound. Enable Exclusive DAC access.
+2. Enable Bit-perfect mode and confirm. Switching modes pauses playback. Press Play to resume.
+3. Start with a stereo lossless track at the device's current sample rate. Known 16, 20 and 24-bit
+   integer PCM, FLAC and ALAC sources are eligible. The player checks the device owner, route,
+   stream formats and available precision. Unsupported tracks pause with a message.
+4. Optionally enable **Allow sample-rate conversion when required** under Bit-perfect mode.
+   Press Play if paused. Mizzle uses the current USB output rate and requests maximum render
+   quality from the output node. The Player and Options show both rates when converting.
+   Resampling changes the samples. The EQ, limiter, software volume and effects remain bypassed.
+   A matching track automatically uses the native path. Turning conversion off pauses a
+   converted track. Leaving Bit-perfect mode resets the option to off.
+5. Turn off Bit-perfect mode to return to the regular sound controls. Exclusive access can remain on.
+
+The dedicated playback path bypasses the regular mixer, equalizer, volume levelling, dynamics,
+crossfeed, speed, balance, visualiser tap and fades. Mute pauses playback. Party Mode and music
+alarms are unavailable while this mode is on. A separate graph per track can leave a gap.
+There is no automatic sample-rate switching. Format checks and listening tests cannot establish
+end-to-end sample identity. Both audio modes are off at launch.
+
 ### Sound
 
 - A **24-band graphic equalizer** with presets, plus **bass** and **treble** controls and an auto-preamp that stops clipping.
@@ -83,10 +123,53 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 - The player keeps playing after its window is closed.
 - The right-click menu shows how long the app has been running (**Uptime**).
 
+### Where your library is saved
+
+| What | Where |
+|---|---|
+| `Music Library.json`: song locations, playlists, ratings, play counts, watched folders and edits kept in the app | `~/Library/Application Support/Mizzle Music` |
+| `Music Tags.json`: song details already read from your files | `~/Library/Application Support/Mizzle Music` |
+| Album covers, which can be made again | `~/Library/Caches/Mizzle Album Covers` |
+
+The About page has buttons that open these folders. To back up your library, copy the `Mizzle Music` folder. Quit
+Mizzle Audio before you move, replace or delete anything in it, because the app saves its own copy when it quits.
+
 ### Coming from Mizzle
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What’s new in 1.6.2
+
+Cancel is now the default action for the hardware volume warning when enabling bit-perfect mode.
+
+### What's new in 1.6.1
+
+- Optional sample-rate conversion for exclusive USB playback. Strict matching remains the default.
+- Player and Options distinguish native PCM from resampled playback.
+
+### What's new in 1.6.0
+
+- Optional direct PCM playback for compatible exclusive USB outputs, with a hardware volume warning.
+- About → Sound now describes both exclusive access and the experimental playback mode.
+
+### What's new in 1.5.0
+
+- Optional exclusive output in Options → Sound with transport labels and Core Audio ownership checks.
+- The source folder includes an optional read-only diagnostic. Run `./check-output.sh` in Terminal
+  from that folder to compare the output's owner with the process ID shown in Options.
+
+### What's new in 1.4.2
+
+- The About page shows where your library is saved, with buttons that open the folders.
+- If the library file can't be read, Mizzle Audio leaves it alone and asks what to do, instead of starting empty and
+  saving over it. It also says so if a save fails.
+- The tag editor beside the list saves one thing at a time, and lists any songs it couldn't save so you can try again.
+- Editing a whole album asks first if its songs are in several folders, in case two albums share a name.
+- Saving covers to a folder never replaces a picture that is already there, and says if any couldn't be saved.
+- **Play these** no longer pauses the app on a very big library.
+- **Remove missing files** shows what it found and asks first. Songs on a drive that isn't connected are
+  kept, and can be played again as soon as you connect it.
 
 ### What's new in 1.4.1
 
@@ -189,7 +272,7 @@ Requires macOS and the Xcode Command Line Tools (`xcode-select --install`).
 ./build.sh
 ```
 
-The script compiles `Music.swift` and `main.swift` for both Apple Silicon and Intel, assembles
+The script compiles `main.swift`, `Music.swift`, `Party.swift`, `ExclusiveDevice.swift` and `DirectPCM.swift` for both Apple Silicon and Intel, assembles
 `Mizzle Audio.app`, signs it ad-hoc (no Apple Developer account needed), zips it for sharing and
 opens it (add `--no-open` to skip that). Put `Mizzle.icns` or `AppIcon.icns` next to the script for the icon.
 

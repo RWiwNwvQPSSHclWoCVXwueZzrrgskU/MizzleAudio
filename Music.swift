@@ -1,5 +1,6 @@
 
 import SwiftUI
+import Darwin
 import Combine
 import CryptoKit
 import CommonCrypto
@@ -190,6 +191,50 @@ enum MusicLibraryFile {
     /// Set after library files are restored from a backup: nothing more is written until Mizzle is reopened,
     /// so the restored details are not overwritten by what the player still holds in memory.
     static var writesPaused = false
+
+    /// What was found where the library should be. A file that is there but can't be read is not the same as no file:
+    /// starting empty and saving would replace it.
+    enum Found {
+        case nothing
+        case library(MusicLibraryData)
+        case unreadable
+    }
+
+    static func read(_ url: URL) -> Found {
+        var info = stat()
+        // Only "there is no such file" counts as nothing there. Any other trouble means there may be a library to protect.
+        if lstat(url.path, &info) != 0 && errno == ENOENT { return .nothing }
+        guard let json = try? Data(contentsOf: url),
+              let lib = try? JSONDecoder().decode(MusicLibraryData.self, from: json) else { return .unreadable }
+        return .library(lib)
+    }
+
+    /// True after an existing library file couldn't be read. Nothing is saved while it is, not even on quitting.
+    static var unreadable = false
+
+    /// Renames the unreadable library so a new one can be started. It is kept, never deleted.
+    static func setAside(_ url: URL) throws {
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let name = url.deletingPathExtension().lastPathComponent + " (damaged \(day.string(from: Date()))).json"
+        try FileManager.default.moveItem(at: url, to: url.deletingLastPathComponent().appendingPathComponent(name))
+    }
+
+    /// Why the last save failed; nil once one works. Only used on `queue`.
+    static var saveProblem: String?
+
+    /// Called on `queue` after each save. The first failure in a row is reported; the next good save clears it.
+    static func saved(problem: String?) {
+        let isNew = problem != nil && saveProblem == nil
+        saveProblem = problem
+        guard isNew, let problem else { return }
+        DispatchQueue.main.async { MusicPlayer.shared.errorText = saveMessage(problem) }
+    }
+
+    static func saveMessage(_ problem: String) -> String {
+        "Your playlists and ratings couldn't be saved: \(problem)"
+    }
 
     /// Copies the library file(s) into a folder (for backups).
     static func copy(to directory: URL) {
@@ -921,6 +966,12 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var history: [PlayEvent] = []
     /// The songs last saved by the tag editor, with what their tags were before. Kept until Mizzle quits.
     @Published private(set) var undoableSave: [(track: MusicTrack, undo: SongTags.Changes)] = []
+    /// How many tag saves or undos are still being written.
+    @Published private(set) var tagWrites = 0
+    /// While Tidy > Remove missing files is looking.
+    @Published private(set) var checkingMissing = false
+    /// Goes up with every tag save and undo, so an editor can tell whether anything else was written since its own.
+    private(set) var tagWriteCount = 0
     @Published private(set) var customPresets: [String: [Double]] = [:] { didSet { scheduleSave() } }
 
     // Settings
@@ -935,7 +986,7 @@ final class MusicPlayer: ObservableObject {
     }
     @Published var repeatAll = false { didSet { setting(repeatAll, "musicRepeat") } }
     @Published var volume: Double = 0.8 { didSet { applyVolume(); applyLoudness(); setting(volume, "musicVolume") } }
-    @Published var muted = false { didSet { applyVolume() } }
+    @Published var muted = false { didSet { if directMode && muted { pause() }; applyVolume() } }
     @Published var crossfade: Double = 0 { didSet { setting(crossfade, "musicCrossfade") } }
     @Published var rate: Double = 1 { didSet { timePitch.rate = Float(rate); setting(rate, "musicRate"); updateNowPlayingInfo() } }
     @Published var balance: Double = 0 { didSet { for d in decks { d.node.pan = Float(balance) }; setting(balance, "musicBalance") } }
@@ -1061,6 +1112,14 @@ final class MusicPlayer: ObservableObject {
     /// The speakers or headphones Mizzle Music plays through ("" = whatever the Mac is using).
     @Published var outputUID: String = UserDefaults.standard.string(forKey: "musicOutputUID") ?? ""
     @Published var outputDevices: [AudioOutput] = []
+    @Published private(set) var reservedOutput: AudioOutput?
+    @Published private(set) var exclusiveStatus = "Select a wired output by name to reserve it."
+    private var exclusiveTimer: Timer?
+    @Published private(set) var directMode = false
+    @Published private(set) var directStatus = ""
+    @Published private(set) var allowRateConversion = false
+    var directRouteLabel: String { directStream?.routeLabel ?? "Direct PCM" }
+    private var directStream: DirectPCM?
     fileprivate var switchingOutput = false
     /// Counts output switches, so only the newest one clears `switchingOutput`.
     private var outputSwitchGeneration = 0
@@ -1164,6 +1223,7 @@ struct AudioOutput: Identifiable, Hashable {
     let id: String               // the device's unique name (stable between launches)
     let name: String
     let deviceID: AudioObjectID
+    let transport: String
 }
 
 enum AudioOutputs {
@@ -1179,7 +1239,7 @@ enum AudioOutputs {
         var out: [AudioOutput] = []
         for id in ids {
             guard hasOutput(id), let uid = text(id, kAudioDevicePropertyDeviceUID), let name = text(id, kAudioObjectPropertyName) else { continue }
-            out.append(AudioOutput(id: uid, name: name, deviceID: id))
+            out.append(AudioOutput(id: uid, name: name, deviceID: id, transport: ExclusiveDevice.transport(id)))
         }
         return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -1207,7 +1267,7 @@ enum AudioOutputs {
         return list.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
     }
 
-    private static func text(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    fileprivate static func text(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
         var address = AudioObjectPropertyAddress(mSelector: selector,
                                                  mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
@@ -1318,6 +1378,7 @@ extension MusicPlayer {
     /// Connects the effects again after one is added or taken out. The sound engine has to be stopped for that,
     /// so the song is then carried on from the same spot.
     fileprivate func rebuildChain() {
+        if directMode { return }
         guard graphBuilt else { return }
         abortCrossfade()
         invalidatePreload()
@@ -1488,7 +1549,242 @@ extension MusicPlayer {
         if abs(preamp - needed) > 0.01 { preamp = needed }
     }
 
+    // Session-only. A pause leaves the user's chosen device reserved until Off or Quit.
+    private func matchesExclusiveRoute(_ target: AudioOutput) -> Bool {
+        guard outputUID == target.id, engine.outputNode.auAudioUnit.deviceID == target.deviceID,
+              AudioOutputs.text(target.deviceID, kAudioDevicePropertyDeviceUID) == target.id else { return false }
+        return (try? ExclusiveDevice.owner(target.deviceID)) == getpid()
+    }
+
+    /// Changing gain paths always pauses. The user explicitly starts playback at unity.
+    func setDirectMode(_ enabled: Bool) {
+        guard enabled != directMode else { return }
+        if enabled {
+            guard let device = reservedOutput, exclusiveTimer != nil,
+                  device.transport == "USB", matchesExclusiveRoute(device) else {
+                directStatus = "Choose a USB device and enable exclusive access first."
+                return
+            }
+        }
+        stopForExclusiveChange()
+        directMode = enabled
+        allowRateConversion = false
+        updateNowPlayingInfo()
+        errorText = nil
+        directStatus = enabled ? "Ready • set hardware volume low, then press Play." : ""
+        if !enabled, let track = nowPlaying, let f = decks[active].file {
+            let position = decks[active].startFrame
+            load(f, track: track, on: decks[active])
+            decks[active].startFrame = position
+            applyEQMemory(for: track)
+        }
+    }
+
+    func setRateConversion(_ allowed: Bool) {
+        guard directMode, allowed != allowRateConversion else { return }
+        // Returning to strict mode must never leave converted audio playing.
+        if !allowed && directStream?.resampled == true { pause() }
+        allowRateConversion = allowed
+        if directStream == nil {
+            errorText = nil
+            directStatus = allowed ? "Ready • conversion allowed when needed. Press Play." :
+                "Strict mode • track and DAC rates must match. Press Play."
+        }
+    }
+
+    private func endDirectStream() {
+        directStream?.stop()
+        directStream = nil
+    }
+
+    private func playDirect(_ d: MusicDeck, from frame: AVAudioFramePosition) {
+        guard let f = d.file else { return }
+        d.generation += 1
+        let generation = d.generation
+        endDirectStream()
+        d.startFrame = max(0, min(frame, max(0, f.length - 1)))
+        let remaining = f.length - d.startFrame
+        do {
+            guard !muted else { throw ExclusiveDevice.Failure("Unmute, then press Play.") }
+            guard let target = reservedOutput, exclusiveTimer != nil, matchesExclusiveRoute(target) else {
+                throw ExclusiveDevice.Failure("Exclusive access unavailable.")
+            }
+            guard remaining > 0, remaining <= Int64(UInt32.max) else {
+                throw ExclusiveDevice.Failure("This track length is outside the direct playback range.")
+            }
+            let path = try DirectPCM(file: f, device: target.deviceID, allowConversion: allowRateConversion)
+            directStream = path
+            path.source.scheduleSegment(f, startingFrame: d.startFrame,
+                frameCount: AVAudioFrameCount(remaining), at: nil,
+                completionCallbackType: .dataPlayedBack) { [weak self, weak d, weak path] _ in
+                DispatchQueue.main.async {
+                    guard let self, let d, let path, self.directStream === path,
+                          self.directMode, self.isPlaying, d.generation == generation else { return }
+                    guard path.graph.isRunning, (try? path.verify()) != nil else {
+                        self.pause()
+                        self.directStatus = "Output changed. Playback paused."
+                        return
+                    }
+                    self.trackEnded()
+                }
+            }
+            path.source.play()
+            isPlaying = true
+            errorText = nil
+            directStatus = "\(path.routeLabel) • \(path.bits)-bit source • stereo • unity gain"
+            startTimer()
+        } catch {
+            endDirectStream()
+            isPlaying = false
+            timer?.invalidate()
+            timer = nil
+            directStatus = "Paused • " + error.localizedDescription
+            errorText = directStatus
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func stopForExclusiveChange() {
+        abortCrossfade()
+        invalidatePreload()
+        cancelRamp()
+        let d = decks[active]
+        if isPlaying {
+            d.startFrame = frameOf(d)
+            clock.position = Double(d.startFrame) / d.sampleRate
+        }
+        endDirectStream()
+        for deck in decks {
+            deck.generation += 1
+            deck.node.stop()
+            deck.fade = 1
+            deck.applyVolume()
+        }
+        isPlaying = false
+        timer?.invalidate()
+        timer = nil
+        meter.reset()
+        engine.stop()
+        updateNowPlayingInfo()
+    }
+
+    @discardableResult
+    private func releaseExclusive(_ message: String) -> Bool {
+        if directMode { setDirectMode(false) }
+        exclusiveTimer?.invalidate()
+        exclusiveTimer = nil
+        if let target = reservedOutput {
+            do {
+                // An unplugged device may no longer exist, or its numeric ID may be recycled.
+                if let uid = AudioOutputs.text(target.deviceID, kAudioDevicePropertyDeviceUID) {
+                    if uid == target.id { try ExclusiveDevice.set(target.deviceID, enabled: false) }
+                } else if (try? ExclusiveDevice.owner(target.deviceID)) == getpid() {
+                    throw ExclusiveDevice.Failure("Could not identify the reserved output.")
+                }
+            } catch {
+                exclusiveStatus = "Release unconfirmed. Switch off again or quit Mizzle Audio. " + error.localizedDescription
+                return false
+            }
+        }
+        reservedOutput = nil
+        exclusiveStatus = message
+        return true
+    }
+
+    func changeExclusive(_ enable: Bool) {
+        guard enable != (reservedOutput != nil) else { return }
+        let continuing = isPlaying && !directMode
+        if !enable {
+            stopForExclusiveChange()
+            guard releaseExclusive("Exclusive access off.") else { return }
+            if continuing { resume() }
+            return
+        }
+        guard !outputUID.isEmpty, let device = AudioOutputs.list().first(where: { $0.id == outputUID }) else {
+            exclusiveStatus = "Select a connected output by name first."
+            return
+        }
+        let transport = ExclusiveDevice.transport(device.deviceID)
+        guard transport != "Bluetooth", transport != "AirPlay" else {
+            exclusiveStatus = "Wireless output selected. Choose the wired device."
+            return
+        }
+        do {
+            let owner = try ExclusiveDevice.owner(device.deviceID)
+            guard owner == -1 || owner == getpid() else {
+                exclusiveStatus = "Another process owns this device (PID \(owner))."
+                return
+            }
+        } catch {
+            exclusiveStatus = error.localizedDescription
+            return
+        }
+        stopForExclusiveChange()
+        reservedOutput = device
+        do {
+            try ExclusiveDevice.set(device.deviceID, enabled: true)
+            try engine.outputNode.auAudioUnit.setDeviceID(device.deviceID)
+            sentTo = device.deviceID
+            guard matchesExclusiveRoute(device) else {
+                throw ExclusiveDevice.Failure("The audio engine did not select the requested output.")
+            }
+            exclusiveStatus = "Exclusive • \(device.name) • \(transport) • verified PID \(getpid())"
+            let monitor = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
+                self?.checkExclusive()
+            }
+            exclusiveTimer = monitor
+            RunLoop.main.add(monitor, forMode: .common)
+            if continuing { resume() }
+        } catch {
+            _ = releaseExclusive("Exclusive access unavailable. " + error.localizedDescription)
+        }
+    }
+
+    private func checkExclusive() {
+        guard let device = reservedOutput, exclusiveTimer != nil else { return }
+        guard matchesExclusiveRoute(device) else {
+            stopForExclusiveChange()
+            releaseExclusive("Output disconnected or ownership lost. Check Output before pressing Play.")
+            refreshOutputs()
+            return
+        }
+        if directMode {
+            if isPlaying, let path = directStream {
+                do {
+                    guard path.graph.isRunning else { throw ExclusiveDevice.Failure("Output stopped.") }
+                    try path.verify()
+                } catch {
+                    pause()
+                    directStatus = error.localizedDescription
+                    errorText = directStatus
+                }
+            }
+            return
+        }
+        if isPlaying && !engine.isRunning && !switchingOutput { engineConfigChanged() }
+    }
+
     fileprivate func ensureEngine() throws {
+        guard !directMode else { throw ExclusiveDevice.Failure("Effects engine disabled.") }
+        if let device = reservedOutput {
+            do {
+                guard exclusiveTimer != nil, matchesExclusiveRoute(device) else {
+                    throw ExclusiveDevice.Failure("Exclusive route lost.")
+                }
+                if !engine.isRunning {
+                    engine.prepare()
+                    try engine.start()
+                }
+                guard matchesExclusiveRoute(device) else {
+                    throw ExclusiveDevice.Failure("The engine changed output during startup.")
+                }
+                return
+            } catch {
+                stopForExclusiveChange()
+                releaseExclusive("Exclusive playback stopped. " + error.localizedDescription)
+                throw error
+            }
+        }
         if !engine.isRunning {
             if !outputUID.isEmpty || sentTo != nil { applyOutput() }
             engine.prepare()
@@ -1500,7 +1796,8 @@ extension MusicPlayer {
 
     /// Sends the music to another speaker or headphone set ("" = the Mac's own choice). Playback carries on from the same spot.
     func setOutput(_ uid: String) {
-        guard uid != outputUID else { return }
+        guard uid != outputUID, reservedOutput == nil else { return }
+        exclusiveStatus = "Exclusive access off."
         outputUID = uid
         UserDefaults.standard.set(uid, forKey: "musicOutputUID")
         outputMayHaveChanged()
@@ -1510,6 +1807,8 @@ extension MusicPlayer {
     /// Once the sound has been sent to a chosen device, the system no longer follows the Mac's output, so it is done here.
     /// Also goes back to a chosen device when it is plugged in again.
     fileprivate func followOutput() {
+        refreshOutputs()
+        if reservedOutput != nil { checkExclusive(); return }
         guard let used = sentTo, let wanted = activeOutput()?.deviceID, wanted != used else { return }
         restartOutput()
     }
@@ -1628,6 +1927,11 @@ extension MusicPlayer {
 
     /// After the output device changes (headphones, a display, ...) the engine stops; start it again and carry on.
     fileprivate func engineConfigChanged() {
+        if directMode { return }
+        if let device = reservedOutput {
+            if !matchesExclusiveRoute(device) { checkExclusive(); return }
+            if engine.isRunning { return }
+        }
         guard isPlaying, !switchingOutput else { return }
         let deck = decks[active]
         let frame = frameOf(deck)
@@ -1785,7 +2089,8 @@ extension MusicPlayer {
 
     fileprivate func frameOf(_ d: MusicDeck) -> AVAudioFramePosition {
         guard let f = d.file else { return 0 }
-        if d.node.isPlaying, let nodeTime = d.node.lastRenderTime, let playerTime = d.node.playerTime(forNodeTime: nodeTime) {
+        let playingNode = directStream?.source ?? d.node
+        if playingNode.isPlaying, let nodeTime = playingNode.lastRenderTime, let playerTime = playingNode.playerTime(forNodeTime: nodeTime) {
             d.lastFrame = min(f.length, max(0, d.startFrame + playerTime.sampleTime))
         }
         return d.lastFrame
@@ -1873,6 +2178,7 @@ extension MusicPlayer {
         guard let track = lookup(id) else { return false }
         do {
             let f = try AVAudioFile(forReading: track.url)
+            endDirectStream()
             abortCrossfade()
             invalidatePreload()
             cancelRamp()
@@ -1881,7 +2187,7 @@ extension MusicPlayer {
                 d.node.stop()
             }
             let deck = decks[active]
-            load(f, track: track, on: deck)
+            if directMode { deck.file = f } else { load(f, track: track, on: deck) }
             beginTrack(track, file: f, deck: deck, startAt: startAt, autostart: autostart)
             if let i = tracks.firstIndex(where: { $0.id == id }), tracks[i].missing { tracks[i].missing = false }
             return true
@@ -1915,6 +2221,19 @@ extension MusicPlayer {
         playCounted = false
         errorText = nil
         loadExtras(for: track)
+        if directMode {
+            if autostart {
+                playDirect(deck, from: deck.startFrame)
+                if isPlaying { notifyChange(track) }
+            } else {
+                isPlaying = false
+                timer?.invalidate()
+                timer = nil
+                updateNowPlayingInfo()
+            }
+            scheduleSave()
+            return
+        }
         applyEQMemory(for: track)
         if autostart {
             do {
@@ -1988,6 +2307,13 @@ extension MusicPlayer {
         timer = nil
         meter.reset()
         savePositionNow()
+        if directMode {
+            d.generation += 1
+            endDirectStream()
+            directStatus = "Paused • direct mode armed"
+            updateNowPlayingInfo()
+            return
+        }
         if fadeEnabled {
             ramp(d, to: 0, over: 0.12) { [weak d] in
                 d?.generation += 1
@@ -2012,6 +2338,10 @@ extension MusicPlayer {
             return
         }
         cancelRamp()
+        if directMode {
+            playDirect(d, from: d.startFrame >= f.length ? 0 : d.startFrame)
+            return
+        }
         do {
             try ensureEngine()
             if fadeEnabled {
@@ -2037,7 +2367,8 @@ extension MusicPlayer {
         invalidatePreload()
         let frame = AVAudioFramePosition(max(0, min(seconds, duration)) * d.sampleRate)
         let clamped = min(frame, max(0, f.length - 1))
-        if isPlaying { scheduleAndPlay(d, from: clamped) } else { d.startFrame = clamped }
+        if isPlaying && directMode { playDirect(d, from: clamped) }
+        else if isPlaying { scheduleAndPlay(d, from: clamped) } else { d.startFrame = clamped }
         clock.position = Double(clamped) / d.sampleRate
         updateNowPlayingInfo()
     }
@@ -2073,7 +2404,11 @@ extension MusicPlayer {
             d.startFrame = 0
             self.clock.position = 0
         }
-        if wasPlaying, d.file != nil, fadeEnabled {
+        if directMode {
+            endDirectStream()
+            directStatus = "Stopped • direct mode armed"
+            finish()
+        } else if wasPlaying, d.file != nil, fadeEnabled {
             ramp(d, to: 0, over: 0.12) { finish() }
         } else {
             cancelRamp()
@@ -2173,7 +2508,7 @@ extension MusicPlayer {
         tickCount += 1
         if tickCount % 200 == 0 { savePositionNow() }
         let remaining = duration - pos
-        if xfOld == nil, loopB == nil, !sleepAtEndOfTrack {
+        if !directMode, xfOld == nil, loopB == nil, !sleepAtEndOfTrack {
             if remaining <= max(6, crossfade + 2), !preloadTried { preloadNext() }
             if remaining <= max(crossfade, 0.1), preloadedTrack != nil, pos > 1 { startCrossfade() }
         }
@@ -2524,7 +2859,12 @@ extension MusicPlayer {
         reloadTotal = reloadRemainingIDs.count
         reloadInProgress = true
         reloadNextChunk()
-        // Files that were missing may be back, such as after a drive is plugged in again.
+        recheckMissing()
+    }
+
+    /// Songs marked as missing may be back, such as after a drive is plugged in again. Only the mark changes,
+    /// so this is fine while the library is locked too.
+    func recheckMissing() {
         let gone = tracks.filter { $0.missing }
         guard !gone.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async {
@@ -2735,7 +3075,7 @@ extension MusicPlayer {
 
     /// Keeps what has been read from the song files, in the library's own style: plain, or encrypted when the library is kept in the vault.
     fileprivate func writeTagCache() {
-        if libraryHidden || MusicLibraryFile.writesPaused { return }
+        if libraryHidden || MusicLibraryFile.writesPaused || MusicLibraryFile.unreadable { return }
         let encrypted = inVault
         let key = libraryKey
         if encrypted && key == nil { return }
@@ -2861,11 +3201,24 @@ extension MusicPlayer {
         scheduleSave()
     }
 
+    func tagSaveStarted() {
+        tagWrites += 1
+        tagWriteCount += 1
+    }
+
     /// Called after the tag editor has saved songs: anything kept only inside Mizzle for them is dropped, because
-    /// the files now have it, and the songs are read again.
-    func tagsSaved(_ saved: [(track: MusicTrack, undo: SongTags.Changes)]) {
+    /// the files now have it, and the songs are read again. `retry` is a second go at a save that partly failed:
+    /// Undo then covers both goes, back to what each song had before the first.
+    func tagsSaved(_ saved: [(track: MusicTrack, undo: SongTags.Changes)], retry: Bool = false) {
+        tagWrites = max(0, tagWrites - 1)
         guard !saved.isEmpty else { return }
-        undoableSave = saved.filter { !$0.undo.isEmpty }
+        let new = saved.filter { !$0.undo.isEmpty }
+        if retry {
+            let had = Set(undoableSave.map { $0.track.url.path })
+            undoableSave += new.filter { !had.contains($0.track.url.path) }
+        } else {
+            undoableSave = new
+        }
         for item in saved { edits[item.track.url.path] = nil }
         let list = saved.map { $0.track }
         refreshChangedTags(list, force: true)
@@ -2877,9 +3230,10 @@ extension MusicPlayer {
     func undoTagSave() {
         guard !stopped(libraryLocked) else { return }
         let list = undoableSave
-        guard !list.isEmpty else { return }
+        guard !list.isEmpty, tagWrites == 0 else { return }
         undoableSave = []
-        DispatchQueue.global(qos: .userInitiated).async {
+        tagSaveStarted()
+        SongTags.queue.async {
             var failed = 0
             for item in list {
                 do { try SongTags.write(item.track.url, item.undo, keepOld: false) } catch { failed += 1 }
@@ -2887,6 +3241,7 @@ extension MusicPlayer {
             let problems = failed
             DispatchQueue.main.async {
                 let player = MusicPlayer.shared
+                player.tagWrites = max(0, player.tagWrites - 1)
                 player.refreshChangedTags(list.map { $0.track }, force: true)
                 if problems > 0 { player.errorText = "\(problems) of \(list.count) songs couldn't be put back." }
             }
@@ -2930,9 +3285,23 @@ extension MusicPlayer {
 
     func lastPlayedDate(_ t: MusicTrack) -> Date? { stats[t.url.path]?.lastPlayed }
 
+    /// The items with these ids, in the order of the ids, repeats included. Ids that aren't there any more are left out.
+    /// Goes through the items once, however many ids there are.
+    static func pick<T>(_ ids: [UUID], from items: [T], id: (T) -> UUID) -> [T] {
+        var wanted = Set(ids)
+        var found: [UUID: T] = [:]
+        found.reserveCapacity(wanted.count)
+        for item in items {
+            if wanted.isEmpty { break }
+            let key = id(item)
+            if wanted.remove(key) != nil { found[key] = item }
+        }
+        return ids.compactMap { found[$0] }
+    }
+
     /// Plays these songs now, in this order: the first starts, the rest go into the queue.
     func playList(_ ids: [UUID]) {
-        let chosen = ids.compactMap { id in tracks.first { $0.id == id } }
+        let chosen = Self.pick(ids, from: tracks) { $0.id }
         guard let first = chosen.first else { return }
         queue = Array(chosen.dropFirst())
         invalidatePreload()
@@ -3085,7 +3454,8 @@ extension MusicPlayer {
         add(panel.urls)
     }
 
-    func add(_ urls: [URL], autoplay: Bool = true) {
+    func add(_ urls: [URL], autoplay requested: Bool = true) {
+        let autoplay = requested && !directMode
         guard !stopped(libraryLocked) else { return }
         guard !libraryHidden else { return }
         // Folders are looked through in the background, with a count in the bottom bar.
@@ -3097,7 +3467,8 @@ extension MusicPlayer {
         finishAdding(found, autoplay: autoplay)
     }
 
-    fileprivate func finishAdding(_ found: [URL], autoplay: Bool) {
+    fileprivate func finishAdding(_ found: [URL], autoplay requested: Bool) {
+        let autoplay = requested && !directMode
         guard !libraryLocked else { return }
         guard !libraryHidden else { return }
         guard !found.isEmpty else {
@@ -3327,10 +3698,74 @@ extension MusicPlayer {
         }
     }
 
+    /// Tidy > Remove missing files. Looks in the background, shows what it found by drive, and asks. Songs on a drive
+    /// that isn't connected aren't missing, only out of reach, so they are never taken out along with the rest.
     func removeMissing() {
-        guard !stopped(libraryLocked) else { return }
-        let gone = Set(tracks.filter { !FileManager.default.fileExists(atPath: $0.url.path) }.map(\.id))
-        remove(gone)
+        guard !stopped(libraryLocked), !checkingMissing, let list = activePlaylistID else { return }
+        let songs = tracks.filter { !$0.temporary }.map { MissingFiles.Song(id: $0.id, path: $0.url.path) }
+        guard !songs.isEmpty else { return }
+        checkingMissing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let places = MissingFiles.look(for: songs)
+            DispatchQueue.main.async {
+                let player = MusicPlayer.shared
+                player.checkingMissing = false
+                guard player.activePlaylistID == list, !player.libraryLocked else { return }
+                player.askAboutMissing(places, in: list)
+            }
+        }
+    }
+
+    private func askAboutMissing(_ places: [MissingFiles.Place], in list: UUID) {
+        let gone = places.filter { $0.connected }
+        let away = places.filter { !$0.connected }
+        let alert = NSAlert()
+        if places.isEmpty {
+            alert.messageText = "No files are missing"
+            alert.informativeText = "Every song in this playlist was found."
+            alert.runModal()
+            return
+        }
+        alert.alertStyle = .warning
+        if gone.isEmpty {
+            // Only out of reach. Keeping them is the button that Return presses.
+            alert.messageText = away.count == 1 ? "\(away[0].drive) isn't connected" : "\(away.count) drives aren't connected"
+            alert.informativeText = MissingFiles.list(away)
+                + "\n\nThese songs aren't missing. Connect the drive and they'll play again. Only take them out if you no longer use the drive."
+            alert.addButton(withTitle: "Keep Them")
+            alert.addButton(withTitle: "Take Them Out")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            takeOutMissing(away, in: list)
+        } else {
+            let n = gone.reduce(0) { $0 + $1.songs.count }
+            alert.messageText = "Take \(n) missing song\(n == 1 ? "" : "s") out of this playlist?"
+            var text = MissingFiles.list(gone)
+                + "\n\nThe files weren't found. If you moved or renamed a music folder, cancel and add the folder again instead."
+            if !away.isEmpty {
+                text += "\n\nThese stay, because the drive isn't connected:\n" + MissingFiles.list(away)
+            }
+            alert.informativeText = text
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Take \(n) Out")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            takeOutMissing(gone, in: list)
+        }
+    }
+
+    /// Looks once more, as a drive may have come or gone while the question was open, then takes out what is still missing.
+    private func takeOutMissing(_ places: [MissingFiles.Place], in list: UUID) {
+        checkingMissing = true
+        let songs = places.flatMap { $0.songs }
+        let agreed = Dictionary(places.map { ($0.drive, $0.connected) }, uniquingKeysWith: { old, _ in old })
+        DispatchQueue.global(qos: .userInitiated).async {
+            let still = MissingFiles.look(for: songs).filter { agreed[$0.drive] == $0.connected }
+            DispatchQueue.main.async {
+                let player = MusicPlayer.shared
+                player.checkingMissing = false
+                guard player.activePlaylistID == list else { return }
+                player.remove(Set(still.flatMap { $0.songs.map { $0.id } }))
+            }
+        }
     }
 
     func clearAll() {
@@ -3733,11 +4168,23 @@ extension MusicPlayer {
 
     /// Called when Mizzle quits.
     func shutdown() {
+        if reservedOutput != nil {
+            stopForExclusiveChange()
+            releaseExclusive("Exclusive access off.")
+        }
         saveWork?.cancel()
         writeLibrary()
         tagSaveWork?.cancel()
         writeTagCache()
         MusicLibraryFile.flush()
+        // The last save failed and the window is going, so say it here.
+        if let problem = MusicLibraryFile.queue.sync(execute: { MusicLibraryFile.saveProblem }) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Your latest changes weren't saved"
+            alert.informativeText = MusicLibraryFile.saveMessage(problem)
+            alert.runModal()
+        }
         try? FileManager.default.removeItem(at: Self.tempFolder)
     }
 }
@@ -3772,11 +4219,15 @@ extension MusicPlayer {
         let encrypted = inVault
         let key = libraryKey
         if encrypted && key == nil { return }
-        if MusicLibraryFile.writesPaused { return }
+        if MusicLibraryFile.writesPaused || MusicLibraryFile.unreadable { return }
         let snapshot = lib
         // Encoding, sealing and writing happen in the background, so a big library never stalls the player.
         MusicLibraryFile.queue.async {
-            guard let json = try? JSONEncoder().encode(snapshot) else { return }
+            let json: Data
+            do { json = try JSONEncoder().encode(snapshot) } catch {
+                MusicLibraryFile.saved(problem: error.localizedDescription)
+                return
+            }
             let fm = FileManager.default
             let d = UserDefaults.standard
             if encrypted {
@@ -3784,7 +4235,11 @@ extension MusicPlayer {
                 guard (try? blob.write(to: MusicLibraryFile.encryptedURL, options: .atomic)) != nil else { return }
                 try? fm.removeItem(at: MusicLibraryFile.plainURL)
             } else {
-                guard (try? json.write(to: MusicLibraryFile.plainURL, options: .atomic)) != nil else { return }
+                do { try json.write(to: MusicLibraryFile.plainURL, options: .atomic) } catch {
+                    MusicLibraryFile.saved(problem: error.localizedDescription)
+                    return
+                }
+                MusicLibraryFile.saved(problem: nil)
                 try? fm.removeItem(at: MusicLibraryFile.encryptedURL)
             }
             // The details used to live in the app's preferences; once the file is safely written they are removed from there.
@@ -3811,17 +4266,72 @@ extension MusicPlayer {
                 return
             }
             lib = decoded
-        } else if let json = (try? Data(contentsOf: MusicLibraryFile.plainURL)) ?? d.data(forKey: "musicLibrary"), let decoded = try? JSONDecoder().decode(MusicLibraryData.self, from: json) {
-            lib = decoded
         } else {
-            // The earlier version kept one playlist as a plain list of paths.
-            let paths = d.stringArray(forKey: "musicPlaylist") ?? []
-            if !paths.isEmpty {
-                lib.playlists = [PlaylistData(name: "Main", paths: paths)]
-                lib.currentPath = d.string(forKey: "musicCurrentPath")
+            switch MusicLibraryFile.read(MusicLibraryFile.plainURL) {
+            case .library(let found):
+                lib = found
+                MusicLibraryFile.unreadable = false
+            case .unreadable:
+                // Nothing is saved from here on, until the person has chosen what to do (askAboutUnreadableLibrary).
+                MusicLibraryFile.unreadable = true
+            case .nothing:
+                MusicLibraryFile.unreadable = false
+                if let json = d.data(forKey: "musicLibrary"),
+                   let decoded = try? JSONDecoder().decode(MusicLibraryData.self, from: json) {
+                    lib = decoded
+                } else {
+                    // The earlier version kept one playlist as a plain list of paths.
+                    let paths = d.stringArray(forKey: "musicPlaylist") ?? []
+                    if !paths.isEmpty {
+                        lib.playlists = [PlaylistData(name: "Main", paths: paths)]
+                        lib.currentPath = d.string(forKey: "musicCurrentPath")
+                    }
+                }
             }
         }
         applyLibrary(lib)
+    }
+
+    /// Asks what to do when the library file is there but can't be read. Called once the window is up; it keeps asking
+    /// until the library opens, a new one is started, or the app quits.
+    func askAboutUnreadableLibrary() {
+        while MusicLibraryFile.unreadable {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Mizzle Audio couldn't read your library"
+            alert.informativeText = "Your music files are fine, and nothing has been changed.\n\nThe file is \u{201C}Music Library.json\u{201D}. If you have a copy of it, choose Show in Finder, put the copy in its place, then Try Again.\n\nStart Fresh keeps the damaged file under a new name and opens an empty library."
+            alert.addButton(withTitle: "Try Again")
+            alert.addButton(withTitle: "Show in Finder")
+            alert.addButton(withTitle: "Start Fresh")
+            alert.addButton(withTitle: "Quit")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                restoreLibrary()
+            case .alertSecondButtonReturn:
+                NSWorkspace.shared.activateFileViewerSelecting([MusicLibraryFile.plainURL])
+            case .alertThirdButtonReturn:
+                do {
+                    // If the file has gone or been mended in the meantime, simply read again.
+                    if case .unreadable = MusicLibraryFile.read(MusicLibraryFile.plainURL) {
+                        try MusicLibraryFile.setAside(MusicLibraryFile.plainURL)
+                    }
+                    restoreLibrary()
+                    if !MusicLibraryFile.unreadable, tracks.isEmpty {
+                        unlockLibrary()                 // an empty library is no use while it is locked
+                        scheduleSave()
+                    }
+                } catch {
+                    let failed = NSAlert()
+                    failed.alertStyle = .warning
+                    failed.messageText = "The damaged file couldn't be renamed"
+                    failed.informativeText = error.localizedDescription + "\n\nNothing has been changed."
+                    failed.runModal()
+                }
+            default:
+                NSApp.terminate(nil)
+                return
+            }
+        }
     }
 
     fileprivate func applyLibrary(_ lib: MusicLibraryData) {
@@ -3902,7 +4412,7 @@ extension MusicPlayer {
         }
         info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = clock.position
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? rate : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? (directMode ? 1 : rate) : 0.0
         center.nowPlayingInfo = info
         center.playbackState = isPlaying ? .playing : .paused
     }
@@ -4135,7 +4645,7 @@ struct MusicPlayerPanel: View {
                     .help("Show or hide the small always-on-top player (\(QuickMiniHotKey.label))")
                 Button { showParty = true } label: { Image(systemName: "party.popper") }
                     .help("Party mode: album covers in full screen, locked with a password")
-                    .disabled(player.tracks.isEmpty || player.libraryHidden || player.privacyMasked)
+                    .disabled(player.directMode || player.tracks.isEmpty || player.libraryHidden || player.privacyMasked)
                     .sheet(isPresented: $showParty) { PartyStartView { showParty = false } }
                 Button { showGoTo = true } label: { Image(systemName: "magnifyingglass") }
                     .help("Go to song (\u{2325}\u{2318}G)")
@@ -4155,7 +4665,7 @@ struct MusicPlayerPanel: View {
                 case 1: MusicPlaylistView(player: player)
                 case 2 where showLyricsTab: MusicLyricsView(player: player, clock: player.clock)
                 case 6 where historyOn: MusicHistoryView(player: player)
-                case 3: MusicEqualizerView(player: player)
+                case 3: MusicEqualizerView(player: player).disabled(player.directMode)
                 case 5: MusicVisualsView(player: player)
                 case 7: MusicAlarmsView(player: player)
                 default: MusicOptionsView(player: player)
@@ -4181,9 +4691,9 @@ struct MusicPlayerPanel: View {
             Button("Previous") { player.previous() }
                 .keyboardShortcut(.leftArrow, modifiers: [.option, .command])
             Button("Volume up") { player.volume = min(1, player.volume + 0.05) }
-                .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                .keyboardShortcut(.upArrow, modifiers: [.option, .command]).disabled(player.directMode)
             Button("Volume down") { player.volume = max(0, player.volume - 0.05) }
-                .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                .keyboardShortcut(.downArrow, modifiers: [.option, .command]).disabled(player.directMode)
             Button("Mute") { player.muted.toggle() }
                 .keyboardShortcut("k", modifiers: [.option, .command])
             Button("Go to song") { showGoTo = true }
@@ -4394,6 +4904,10 @@ final class MusicAlarmCenter: ObservableObject {
     }
 
     private func ring(_ alarm: MusicAlarm) {
+        if MusicPlayer.shared.directMode {
+            lastProblem = "Alarm skipped while direct PCM mode is enabled."
+            return
+        }
         let problem = MusicPlayer.shared.startAlarm(playlist: alarm.playlistID, shuffle: alarm.shuffle,
                                                     fadeSeconds: alarm.fadeSeconds, playMinutes: alarm.playMinutes)
         lastProblem = problem
@@ -4440,6 +4954,7 @@ final class MusicAlarmCenter: ObservableObject {
 extension MusicPlayer {
     /// Starts a playlist for a music alarm, rising gently from silence. Returns a problem to show, or nil.
     func startAlarm(playlist: UUID?, shuffle: Bool, fadeSeconds: Double, playMinutes: Int?) -> String? {
+        if directMode { return "Music alarms are disabled during direct PCM playback." }
         if libraryHidden {
             return "Your playlists are kept inside the vault, so the alarm couldn't start the music while Mizzle is locked."
         }
@@ -5339,8 +5854,8 @@ struct MusicNowPlayingView: View {
                         HStack {
                             Label("Playback", systemImage: "slider.horizontal.3").font(.headline)
                             Spacer()
-                            MusicMidnightButton(player: player).controlSize(.small)
-                            Text("\(player.rate, specifier: "%.2g")×").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            MusicMidnightButton(player: player).controlSize(.small).disabled(player.directMode)
+                            Text("\(player.directMode ? 1.0 : player.rate, specifier: "%.2g")×").font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
                         extras
                         if let error = player.errorText {
@@ -5432,7 +5947,14 @@ struct MusicNowPlayingView: View {
             Button { player.muted.toggle() } label: {
                 Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.fill").foregroundStyle(player.muted ? .red : .secondary)
             }.buttonStyle(.borderless)
-            Slider(value: $player.volume, in: 0...1).disabled(player.muted)
+            if player.directMode {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(player.directRouteLabel).font(.caption.weight(.medium))
+                    Text("Use hardware volume").font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                Slider(value: $player.volume, in: 0...1).disabled(player.muted)
+            }
             Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary)
         }
         .controlSize(.small)
@@ -5502,7 +6024,7 @@ struct MusicNowPlayingView: View {
                         if player.rate == rate { Label(speedText(rate), systemImage: "checkmark") } else { Text(speedText(rate)) }
                     }
                 }
-            } label: { Label("Speed", systemImage: "speedometer") }
+            } label: { Label("Speed", systemImage: "speedometer") }.disabled(player.directMode)
         }
         .controlSize(.small)
     }
@@ -5599,6 +6121,182 @@ enum MusicBrowse: Equatable {
 struct TagEditRequest: Identifiable {
     let id = UUID()
     let tracks: [MusicTrack]
+    /// Opened for a whole album, not for songs picked by hand: Save then asks first if they come from several folders.
+    var wholeAlbum = false
+}
+
+/// Finds songs whose files can't be found, and whether that is because their drive isn't connected.
+enum MissingFiles {
+    struct Song {
+        let id: UUID
+        let path: String
+    }
+
+    struct Place {
+        let drive: String
+        let connected: Bool
+        var songs: [Song]
+    }
+
+    static func look(for songs: [Song]) -> [Place] {
+        sort(songs, exists: { FileManager.default.fileExists(atPath: $0) }, connected: isConnected)
+    }
+
+    /// A drive counts as connected only if it is really mounted: an unplugged one can leave an empty folder behind.
+    static func isConnected(_ root: String) -> Bool {
+        let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
+        if mounted.contains(where: { $0.path == root }) { return true }
+        return URL(fileURLWithPath: root).resolvingSymlinksInPath().path == "/"      // the Mac's own disk
+    }
+
+    /// The external drive a file is on, such as "/Volumes/Music SSD"; nil for the Mac's own disk.
+    static func driveRoot(_ path: String) -> String? {
+        let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true)
+        return parts.count > 1 && parts[0] == "Volumes" ? "/Volumes/\(parts[1])" : nil
+    }
+
+    static func sort(_ songs: [Song], exists: (String) -> Bool, connected: (String) -> Bool) -> [Place] {
+        var byDrive: [String: [Song]] = [:]
+        for song in songs where !exists(song.path) { byDrive[driveRoot(song.path) ?? "", default: []].append(song) }
+        // The drives are looked at after the files, so one pulled out halfway through is seen to be gone.
+        return byDrive.map { root, missing in
+            Place(drive: root.isEmpty ? "This Mac" : String(root.dropFirst("/Volumes/".count)),
+                  connected: root.isEmpty || connected(root), songs: missing)
+        }
+        .sorted { $0.songs.count > $1.songs.count }
+    }
+
+    static func list(_ places: [Place]) -> String {
+        places.prefix(8).map { "\($0.drive): \($0.songs.count) song\($0.songs.count == 1 ? "" : "s")" }.joined(separator: "\n")
+            + (places.count > 8 ? "\nand \(places.count - 8) more" : "")
+    }
+}
+
+/// Which album folders some songs are in. Albums go by name, so two different ones called "Greatest Hits" share a tile;
+/// this is how that shows before their tags are changed together.
+enum AlbumFolders {
+    struct Group: Equatable {
+        let name: String         // "Queen / Greatest Hits"
+        var songs: Int
+    }
+
+    /// The discs of one album count as one folder, whether they are "CD1" and "CD2" inside it or
+    /// "Album CD1" and "Album CD2" side by side.
+    static func groups(_ files: [URL]) -> [Group] {
+        var order: [String] = []
+        var found: [String: Group] = [:]
+        for file in files {
+            var folder = file.deletingLastPathComponent()
+            var name = folder.lastPathComponent
+            if name.range(of: "^(cd|dis[ck]|dvd)[ ._-]*[0-9]{1,2}([^0-9].*)?$", options: [.regularExpression, .caseInsensitive]) != nil {
+                folder = folder.deletingLastPathComponent()
+                name = folder.lastPathComponent
+            }
+            if let end = name.range(of: "[ ._-]*[ ._(\\[-](cd|dis[ck]|dvd)[ ._-]*[0-9]{1,2}[)\\]]?$", options: [.regularExpression, .caseInsensitive]),
+               end.lowerBound > name.startIndex {
+                name = String(name[..<end.lowerBound])
+            }
+            let parent = folder.deletingLastPathComponent()
+            let key = (parent.path + "/" + name).lowercased()
+            if found[key] == nil {
+                order.append(key)
+                let above = parent.lastPathComponent
+                found[key] = Group(name: above.isEmpty || above == "/" ? name : "\(above) / \(name)", songs: 0)
+            }
+            found[key]?.songs += 1
+        }
+        return order.compactMap { found[$0] }.sorted { $0.songs > $1.songs }
+    }
+
+    /// The first few folders, one to a line.
+    static func list(_ groups: [Group]) -> String {
+        var lines = groups.prefix(8).map { "\($0.name): \($0.songs) song\($0.songs == 1 ? "" : "s")" }
+        if groups.count > 8 { lines.append("and \(groups.count - 8) more folders") }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Saves cover pictures as files. Used by both tag editors.
+enum CoverExport {
+    static func fileExtension(_ data: Data) -> String {
+        let p = data.prefix(4)
+        if p == Data([0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if p.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        return "jpg"
+    }
+
+    static func safeName(_ s: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:?*|\"<>")
+        let out = String(s.unicodeScalars.filter { !bad.contains($0) }).trimmingCharacters(in: .whitespaces)
+        return out.isEmpty ? "cover" : out
+    }
+
+    /// Writes a new file and never replaces one: the Mac itself refuses if the name is taken, whatever its capitals,
+    /// and then "Song (2)", "Song (3)" and so on are tried. Returns what went wrong, or nil.
+    static func writeNew(_ data: Data, named base: String, ext: String, in folder: URL) -> String? {
+        for n in 1...9999 {
+            let path = folder.appendingPathComponent(n == 1 ? "\(base).\(ext)" : "\(base) (\(n)).\(ext)").path
+            let file = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            if file < 0 {
+                if errno == EEXIST { continue }
+                return String(cString: strerror(errno))
+            }
+            var problem: String?
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var done = 0
+                while done < bytes.count, let start = bytes.baseAddress {
+                    let wrote = write(file, start + done, bytes.count - done)
+                    if wrote < 0 && errno == EINTR { continue }
+                    if wrote <= 0 { problem = String(cString: strerror(errno)); return }
+                    done += wrote
+                }
+            }
+            if close(file) != 0 && problem == nil { problem = String(cString: strerror(errno)) }
+            if problem != nil { unlink(path) }          // only the part-written file made just above
+            return problem
+        }
+        return "too many files have that name"
+    }
+
+    /// Asks where, then saves one picture. The Mac asks before replacing a file.
+    static func saveOne(_ data: Data, named name: String) {
+        let panel = NSSavePanel()
+        panel.title = "Save cover"
+        panel.nameFieldStringValue = "\(safeName(name)).\(fileExtension(data))"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try data.write(to: url, options: .atomic) } catch {
+            tell("The cover wasn't saved", error.localizedDescription)
+        }
+    }
+
+    /// Asks for a folder, then saves each song's own cover there, named after the song.
+    static func saveMany(_ covers: [(song: String, data: Data)]) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a folder to save the covers into"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        var failed: [String] = []
+        for cover in covers {
+            if let problem = writeNew(cover.data, named: safeName(cover.song), ext: fileExtension(cover.data), in: folder) {
+                failed.append("\(cover.song): \(problem)")
+            }
+        }
+        guard !failed.isEmpty else { return }
+        var text = failed.prefix(8).joined(separator: "\n")
+        if failed.count > 8 { text += "\nand \(failed.count - 8) more" }
+        tell("\(failed.count) of \(covers.count) covers weren't saved", text)
+    }
+
+    private static func tell(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
 }
 
 /// One text a bulk fix would change.
@@ -5632,6 +6330,10 @@ final class TagEditModel: ObservableObject {
     private var coverChange = SongTags.CoverChange.keep
     private var infos: [UUID: SongTags.Info] = [:]
     private var firstExtras: [ExtraTag] = []
+    /// After a save that partly failed: what did get saved, so that trying again only writes the songs that need it.
+    private var alreadySaved: [UUID: SongTags.Changes] = [:]
+    private var retrying = false
+    private var lastWrite = 0
 
     init(player: MusicPlayer, tracks: [MusicTrack]) {
         self.player = player
@@ -5662,6 +6364,7 @@ final class TagEditModel: ObservableObject {
         let songs = tracks
         let keepCovers = songs.count <= 50
         DispatchQueue.global(qos: .userInitiated).async {
+            SongTags.queue.sync {}          // if a save is still being written, wait, so these are the new tags
             var found: [UUID: SongTags.Info] = [:]
             var failed: [String] = []
             for t in songs {
@@ -5687,6 +6390,27 @@ final class TagEditModel: ObservableObject {
             let notRead = failed
             DispatchQueue.main.async { self.show(infos, notRead) }
         }
+    }
+
+    /// After everything was saved: forgets the changes and reads the files again, so Save has nothing left to do.
+    func reload() {
+        guard saving == nil else { return }
+        infos = [:]
+        unreadable = []
+        problems = []
+        values = [:]
+        mixed = []
+        touched = []
+        extras = []
+        added = []
+        numberSongs = false
+        cover = nil
+        coverData = nil
+        coverChange = .keep
+        alreadySaved = [:]
+        retrying = false
+        loading = true
+        load()
     }
 
     private func show(_ found: [UUID: SongTags.Info], _ failed: [String]) {
@@ -5781,9 +6505,14 @@ final class TagEditModel: ObservableObject {
 
     /// Saves the changed fields, and what the file names say when a pattern is given. `done` runs if every song was saved.
     func save(pattern: NamePattern?, underscores: Bool, fixes: [TagFixRow] = [], done: @escaping () -> Void) {
+        guard saving == nil, !loading else { return }
         guard !player.libraryLocked else { problems = [LibraryLock.message]; return }
         var jobs: [(track: MusicTrack, changes: SongTags.Changes)] = []
         problems = []
+        if player.tagWriteCount != lastWrite {      // an undo or another editor has been at work since, so start afresh
+            alreadySaved = [:]
+            retrying = false
+        }
         for (i, t) in tracks.enumerated() {
             var changes = SongTags.Changes()
             let canWrite = infos[t.id]?.writable == true
@@ -5807,20 +6536,26 @@ final class TagEditModel: ObservableObject {
                 for (old, new) in zip(firstExtras, extras) where old.value != new.value { changes.extras[new.key] = new.value }
             }
             if changes.isEmpty { continue }
+            if let before = alreadySaved[t.id], before.sameEdit(as: changes) { continue }
             if canWrite { jobs.append((track: t, changes: changes)) } else { keepInside(t, changes) }
         }
         guard !jobs.isEmpty else { done(); return }
         saving = 0
+        player.tagSaveStarted()
+        lastWrite = player.tagWriteCount
         let work = jobs
+        let retry = retrying
         let keepOld = jobs.count <= 500          // undo holds every old tag in memory, covers included
-        DispatchQueue.global(qos: .userInitiated).async {
+        SongTags.queue.async {
             var saved: [(track: MusicTrack, undo: SongTags.Changes)] = []
+            var written: [UUID: SongTags.Changes] = [:]
             var failed: [String] = []
             for (i, job) in work.enumerated() {
                 let name = job.track.url.lastPathComponent
                 do {
                     let undo = try SongTags.write(job.track.url, job.changes, keepOld: keepOld)
                     saved.append((track: job.track, undo: undo))
+                    written[job.track.id] = job.changes
                 } catch let e as FixError {
                     failed.append("\(name): \(e.message)")
                 } catch {
@@ -5830,11 +6565,14 @@ final class TagEditModel: ObservableObject {
                 DispatchQueue.main.async { self.saving = count }
             }
             let good = saved
+            let goodChanges = written
             let bad = failed
             DispatchQueue.main.async {
                 self.saving = nil
                 self.problems = bad
-                self.player.tagsSaved(good)
+                self.alreadySaved.merge(goodChanges) { $1 }
+                self.retrying = !bad.isEmpty && (retry || !good.isEmpty)
+                self.player.tagsSaved(good, retry: retry)
                 if bad.isEmpty { done() }
             }
         }
@@ -5866,7 +6604,6 @@ struct MusicInlineTagPanel: View {
     @ObservedObject var player: MusicPlayer
     let tracks: [MusicTrack]
     @StateObject private var model: TagEditModel
-    @ViewState private var saving = false
 
     init(player: MusicPlayer, tracks: [MusicTrack]) {
         self.player = player
@@ -5887,12 +6624,13 @@ struct MusicInlineTagPanel: View {
                 ProgressView("Reading tags\u{2026}")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                coverBlock
+                coverBlock.disabled(model.saving != nil)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(model.fields, id: \.self) { field in
                             compactRow(field)
                         }
+                        .disabled(model.saving != nil)
                         if !model.unreadable.isEmpty {
                             Divider()
                             Text("Can't edit: \(model.unreadable.joined(separator: ", "))")
@@ -5901,6 +6639,7 @@ struct MusicInlineTagPanel: View {
                     }
                     .padding(.horizontal, 2)
                 }
+                if !model.problems.isEmpty { failures }
                 buttons
             }
         }
@@ -5920,6 +6659,27 @@ struct MusicInlineTagPanel: View {
                 Text(model.versions.joined(separator: ", "))
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
+        }
+    }
+
+    private var changeText: String {
+        let n = model.touched.count
+        if n == 0 { return model.coverIsUnchanged ? "No changes" : "Cover changed" }
+        return "\(n) field\(n == 1 ? "" : "s") changed" + (model.coverIsUnchanged ? "" : ", and the cover")
+    }
+
+    /// Songs that couldn't be saved. The changes are kept, so Save can be pressed again.
+    private var failures: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(model.problems.count == 1 ? "1 song wasn't saved. Your changes are still here, so you can try again."
+                 : "\(model.problems.count) songs weren't saved. Your changes are still here, so you can try again.")
+                .font(.caption.weight(.medium)).foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(model.problems.joined(separator: "\n")).font(.caption2).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }
+            .frame(maxHeight: 60)
         }
     }
 
@@ -5966,15 +6726,14 @@ struct MusicInlineTagPanel: View {
                 ProgressView(value: Double(n), total: Double(max(1, tracks.count))).frame(width: 90)
                 Text("Saving\u{2026}").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text(model.touched.isEmpty && model.added.isEmpty ? "No changes" : "\(model.touched.count) field\(model.touched.count == 1 ? "" : "s") changed")
+                Text(changeText)
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Save") {
-                saving = true
-                model.save(pattern: nil, underscores: false) { saving = false }
+            Button(model.problems.isEmpty ? "Save" : "Try again") {
+                model.save(pattern: nil, underscores: false) { [weak editor = model] in editor?.reload() }
             }
-            .disabled(model.touched.isEmpty && model.added.isEmpty && model.coverIsUnchanged)
+            .disabled(model.saving != nil || (model.touched.isEmpty && model.added.isEmpty && model.coverIsUnchanged))
             .keyboardShortcut(.defaultAction)
         }
     }
@@ -5989,50 +6748,13 @@ struct MusicInlineTagPanel: View {
 
     private func saveCover() {
         if (model.single || !model.coversDiffer), let data = model.coverData {
-            let panel = NSSavePanel()
-            panel.title = "Save cover"
-            let baseName: String = {
-                if let t = tracks.first {
-                    let album = model.values[.album] ?? ""
-                    return album.isEmpty ? t.url.deletingPathExtension().lastPathComponent : album
-                }
-                return "cover"
-            }()
-            let ext = coverExtensionBytes(data)
-            panel.nameFieldStringValue = "\(sanitised(baseName)).\(ext)"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            try? data.write(to: url)
+            let album = model.values[.album] ?? ""
+            CoverExport.saveOne(data, named: album.isEmpty ? (tracks.first?.url.deletingPathExtension().lastPathComponent ?? "cover") : album)
             return
         }
-        let panel = NSOpenPanel()
-        panel.title = "Choose a folder to save the covers into"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        var seen: [String: Int] = [:]
-        for track in tracks {
-            guard let data = model.coverByTrack[track.id] else { continue }
-            let ext = coverExtensionBytes(data)
-            let base = sanitised(track.url.deletingPathExtension().lastPathComponent)
-            seen[base, default: 0] += 1
-            let n = seen[base] ?? 1
-            let name = n == 1 ? "\(base).\(ext)" : "\(base) (\(n)).\(ext)"
-            try? data.write(to: folder.appendingPathComponent(name))
-        }
-    }
-
-    private func coverExtensionBytes(_ data: Data) -> String {
-        let p = data.prefix(4)
-        if p == Data([0x89, 0x50, 0x4E, 0x47]) { return "png" }
-        if p.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
-        return "jpg"
-    }
-
-    private func sanitised(_ s: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:?*|\"<>")
-        let out = String(s.unicodeScalars.filter { !bad.contains($0) }).trimmingCharacters(in: .whitespaces)
-        return out.isEmpty ? "cover" : out
+        CoverExport.saveMany(tracks.compactMap { t in
+            model.coverByTrack[t.id].map { (song: t.url.deletingPathExtension().lastPathComponent, data: $0) }
+        })
     }
 }
 
@@ -6256,7 +6978,12 @@ struct MusicTagFailuresView: View {
 
 struct MusicTagEditor: View {
     @StateObject private var model: TagEditModel
+    var wholeAlbum = false
     var onClose: () -> Void
+    @ViewState private var askFolders = false
+    @ViewState private var folderTitle = ""          // worked out when Save is pressed, not each time the window redraws
+    @ViewState private var folderText = ""
+    @ViewState private var foldersAgreed = false     // asked once, not again when trying again
     @ViewState private var page = 0                  // 0 = tags, 1 = from file name, 2 = other tags, 3 = bulk fixes
     @ViewState private var fix = TextFix.replace
     @ViewState private var fixField: TagField? = .title
@@ -6267,7 +6994,8 @@ struct MusicTagEditor: View {
     @AppStorage("musicNamePattern") private var pattern = "{track} - {title} - {artist} - {album}"
     @AppStorage("musicNameUnderscores") private var underscores = true
 
-    init(player: MusicPlayer, tracks: [MusicTrack], onClose: @escaping () -> Void) {
+    init(player: MusicPlayer, tracks: [MusicTrack], wholeAlbum: Bool = false, onClose: @escaping () -> Void) {
+        self.wholeAlbum = wholeAlbum
         _model = StateObject(wrappedValue: TagEditModel(player: player, tracks: tracks))
         self.onClose = onClose
     }
@@ -6335,6 +7063,7 @@ struct MusicTagEditor: View {
                 }
             }
             .frame(height: 400)
+            .disabled(model.saving != nil)
             notes
             buttons
         }
@@ -6422,50 +7151,14 @@ struct MusicTagEditor: View {
     private func saveCover() {
         if model.single || (!model.coversDiffer && model.coverData != nil) {
             guard let data = model.coverData else { return }
-            let panel = NSSavePanel()
-            panel.title = "Save cover"
-            let baseName = model.tracks.first.map {
-                let album = model.values[.album] ?? ""
-                return album.isEmpty ? $0.url.deletingPathExtension().lastPathComponent : album
-            } ?? "cover"
-            let ext = coverExtension(for: data)
-            let safe = sanitise(baseName)
-            panel.nameFieldStringValue = "\(safe).\(ext)"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            try? data.write(to: url)
+            let album = model.values[.album] ?? ""
+            CoverExport.saveOne(data, named: album.isEmpty ? (model.tracks.first?.url.deletingPathExtension().lastPathComponent ?? "cover") : album)
             return
         }
         // Multiple or differing covers: pick a folder and save each song's own cover.
-        let panel = NSOpenPanel()
-        panel.title = "Choose a folder to save the covers into"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        var seen: [String: Int] = [:]
-        for track in model.tracks {
-            guard let data = model.coverByTrack[track.id] else { continue }
-            let ext = coverExtension(for: data)
-            let base = sanitise(track.url.deletingPathExtension().lastPathComponent)
-            seen[base, default: 0] += 1
-            let n = seen[base] ?? 1
-            let name = n == 1 ? "\(base).\(ext)" : "\(base) (\(n)).\(ext)"
-            try? data.write(to: folder.appendingPathComponent(name))
-        }
-    }
-
-    private func coverExtension(for data: Data) -> String {
-        let p = data.prefix(4)
-        if p == Data([0x89, 0x50, 0x4E, 0x47]) { return "png" }
-        if p.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
-        return "jpg"
-    }
-
-    private func sanitise(_ s: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:?*|\"<>")
-        let out = String(s.unicodeScalars.filter { !bad.contains($0) }).trimmingCharacters(in: .whitespaces)
-        return out.isEmpty ? "cover" : out
+        CoverExport.saveMany(model.tracks.compactMap { t in
+            model.coverByTrack[t.id].map { (song: t.url.deletingPathExtension().lastPathComponent, data: $0) }
+        })
     }
 
     /// Reads a picture and makes it a sensible size for a tag: at most 1000 pixels on its long side.
@@ -6694,12 +7387,43 @@ struct MusicTagEditor: View {
                 .keyboardShortcut(.cancelAction)
                 .disabled(model.saving != nil)
             Button(saveTitle) {
-                model.save(pattern: page == 1 ? parsed : nil, underscores: underscores,
-                           fixes: page == 3 ? fixRows : [], done: onClose)
+                if needsFolderQuestion() { askFolders = true } else { save() }
             }
             .keyboardShortcut(.defaultAction)
             .disabled(!canSave)
+            .alert(folderTitle, isPresented: $askFolders) {
+                Button("Save all") { foldersAgreed = true; save() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(folderText + "\n\nAlbums with the same name are shown as one. If these are different albums, cancel and select just the songs you want.")
+            }
         }
+    }
+
+    private func save() {
+        model.save(pattern: page == 1 ? parsed : nil, underscores: underscores,
+                   fixes: page == 3 ? fixRows : [], done: onClose)
+    }
+
+    /// The songs this page would change.
+    private var affected: [MusicTrack] {
+        if page == 1, let p = parsed { return model.tracks.filter { p.read($0.url, underscores: underscores) != nil } }
+        if page == 3 {
+            let ids = Set(fixRows.map(\.track))
+            return model.tracks.filter { ids.contains($0.id) }
+        }
+        return model.tracks
+    }
+
+    /// Whether to ask before saving a whole album, because its songs come from several folders.
+    private func needsFolderQuestion() -> Bool {
+        guard wholeAlbum, !foldersAgreed else { return false }
+        let songs = affected
+        let folders = AlbumFolders.groups(songs.map(\.url))
+        guard folders.count > 1 else { return false }
+        folderTitle = "These \(songs.count) songs are in \(folders.count) folders"
+        folderText = AlbumFolders.list(folders)
+        return true
     }
 
     private var saveTitle: String {
@@ -6892,10 +7616,10 @@ struct MusicPlaylistView: View {
     }
 
     /// Opens the tag editor for these songs, in the order they are listed.
-    private func editTags(_ ids: Set<UUID>) {
+    private func editTags(_ ids: Set<UUID>, wholeAlbum: Bool = false) {
         guard !player.libraryLocked else { return }
         let songs = shown.filter { ids.contains($0.id) && !$0.missing && !$0.temporary }
-        if !songs.isEmpty { editing = TagEditRequest(tracks: songs) }
+        if !songs.isEmpty { editing = TagEditRequest(tracks: songs, wholeAlbum: wholeAlbum) }
     }
 
     private func targets(_ t: MusicTrack) -> Set<UUID> { selection.contains(t.id) ? selection : [t.id] }
@@ -6942,7 +7666,7 @@ struct MusicPlaylistView: View {
                 footer
             }
             .sheet(item: $editing) { request in
-                MusicTagEditor(player: player, tracks: request.tracks) { editing = nil }
+                MusicTagEditor(player: player, tracks: request.tracks, wholeAlbum: request.wholeAlbum) { editing = nil }
             }
             .sheet(item: $tidySheet) { sheet in
                 switch sheet {
@@ -7164,8 +7888,8 @@ struct MusicPlaylistView: View {
                 Button("Remove duplicates") { player.removeDuplicates() }
                     .disabled(player.libraryLocked)
                 Button("Find duplicates\u{2026}") { tidySheet = .duplicates }
-                Button("Remove missing files") { player.removeMissing() }
-                    .disabled(player.libraryLocked)
+                Button("Remove missing files\u{2026}") { player.removeMissing() }
+                    .disabled(player.libraryLocked || player.checkingMissing)
                 Button("Reload tags from files") { player.reloadTags() }
                     .disabled(player.libraryLocked)
                 Button("Show songs with tag problems\u{2026}") { tidySheet = .tagFailures }
@@ -7175,7 +7899,7 @@ struct MusicPlaylistView: View {
                 Button("Show scan problems\u{2026}") { tidySheet = .scanProblems }
                     .disabled(player.scanProblems.isEmpty)
                 Button("Undo last tag save") { player.undoTagSave() }
-                    .disabled(player.undoableSave.isEmpty || player.libraryLocked)
+                    .disabled(player.undoableSave.isEmpty || player.tagWrites > 0 || player.libraryLocked)
                 Divider()
                 Button("Save playlist as M3U\u{2026}") { player.savePlaylistFile(format: .m3u) }
                 Button("Save playlist as PLS\u{2026}") { player.savePlaylistFile(format: .pls) }
@@ -7432,7 +8156,7 @@ extension MusicPlaylistView {
             Button("Play next") { player.playNext(ids) }
             Button("Add to queue") { player.enqueue(ids) }
             Button("Show songs") { openAlbum = album.id }
-            Button("Edit the album's tags\u{2026}") { editTags(ids) }
+            Button("Edit the album's tags\u{2026}") { editTags(ids, wholeAlbum: true) }
                 .disabled(player.libraryLocked)
             Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(album.tracks.map(\.url)) }
@@ -7455,7 +8179,7 @@ extension MusicPlaylistView {
                         Button { player.playList(album.tracks.map(\.id)) } label: { Label("Play", systemImage: "play.fill") }
                         Button { player.playList(album.tracks.map(\.id).shuffled()) } label: { Label("Shuffle", systemImage: "shuffle") }
                         Button("Add to queue") { player.enqueue(Set(album.tracks.map(\.id))) }
-                        Button("Edit tags\u{2026}") { editTags(Set(album.tracks.map(\.id))) }
+                        Button("Edit tags\u{2026}") { editTags(Set(album.tracks.map(\.id)), wholeAlbum: true) }
                             .disabled(player.libraryLocked)
                     }
                     .controlSize(.small)
@@ -8068,6 +8792,50 @@ struct MusicEqualizerView: View {
     }
 }
 
+private struct ExclusiveOutputControl: View {
+    @ViewState private var confirmDirect = false
+    @ObservedObject var player: MusicPlayer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Exclusive DAC access", isOn: Binding(
+                get: { player.reservedOutput != nil },
+                set: { player.changeExclusive($0) }
+            ))
+            Text(player.exclusiveStatus)
+                .font(.footnote)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Bit-perfect mode (experimental)", isOn: Binding(
+                get: { player.directMode },
+                set: { enable in
+                    if enable { confirmDirect = true } else { player.setDirectMode(false) }
+                }
+            ))
+            .disabled(!player.directMode && player.reservedOutput?.transport != "USB")
+            .alert("Lower the hardware volume first", isPresented: $confirmDirect) {
+                Button("Cancel", role: .cancel) {}
+                    .keyboardShortcut(.defaultAction)
+                Button("Enable and pause") { player.setDirectMode(true) }
+            } message: {
+                Text("Full digital level bypasses Mizzle’s volume and limiter. Only continue with an independent volume control turned down. Playback pauses until you press Play. Music alarms are disabled in this mode.")
+            }
+            Toggle("Allow sample-rate conversion when required", isOn: Binding(
+                get: { player.allowRateConversion },
+                set: { player.setRateConversion($0) }
+            ))
+            .disabled(!player.directMode)
+            .padding(.leading, 18)
+            Text(player.directMode ? player.directStatus : "Requires exclusive USB. Stereo lossless tracks must match the DAC rate unless conversion is enabled.")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if player.directMode {
+                Text(player.allowRateConversion
+                     ? "EQ and effects stay bypassed. Resampled tracks are not bit-perfect."
+                     : "EQ and effects bypassed. Device processing cannot be verified.").font(.caption)
+            }
+        }
+    }
+}
+
 struct MusicOptionsView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("musicVisualStyle") private var visualStyle = MusicVisualStyle.bars.rawValue
@@ -8085,18 +8853,21 @@ struct MusicOptionsView: View {
                     Text("Output")
                     Picker("Output", selection: Binding(get: { player.outputUID }, set: { player.setOutput($0) })) {
                         Text("Mac's own choice").tag("")
-                        ForEach(player.outputDevices) { Text($0.name).tag($0.id) }
+                        ForEach(player.outputDevices) { output in Text(output.name + " · " + output.transport).tag(output.id) }
                         if !player.outputUID.isEmpty && !player.outputDevices.contains(where: { $0.id == player.outputUID }) {
                             Text("Chosen device (not connected)").tag(player.outputUID)
                         }
                     }
                     .labelsHidden()
+                    .disabled(player.reservedOutput != nil)
                     Button { player.refreshOutputs() } label: { Image(systemName: "arrow.clockwise") }
                         .help("Look for speakers and headphones again")
                 }
                 .onAppear { player.refreshOutputs() }
-                Text("Choose where Mizzle Audio plays, for example your headphones or AirPlay speakers. The video player and other apps keep using the Mac's own output.")
+                ExclusiveOutputControl(player: player)
+                Text("Other apps may lose sound on this device, even while paused. Switch off before changing outputs. Quitting releases it.")
                     .font(.footnote).foregroundStyle(.secondary)
+                if !player.directMode {
                 HStack {
                     Text("Crossfade")
                     Slider(value: $player.crossfade, in: 0...12, step: 1)
@@ -8125,6 +8896,7 @@ struct MusicOptionsView: View {
                     .help("A short ramp so playback doesn't click or cut off mid-note. Turn off if you want instant transitions.")
                 Toggle("Midnight mode boosts the deep bass (for low-volume listening)", isOn: $player.midnightBoostsBass)
                     .help("On (default): the deep bass is lifted so low-volume listening still feels full, like the midnight mode on a home theatre. Off: the deep bass is cut instead, which helps avoid disturbing neighbours through walls.")
+                }
                 Toggle("Shuffle avoids the same artist twice in a row", isOn: $player.shuffleSpread)
             }
             Section("Look") {
@@ -8530,6 +9302,7 @@ struct MusicAboutView: View {
                 "List view shows no album art, so it stays quick. The album wall scrolls smoothly; Get all covers saves every album's cover on this Mac.",
             ])
             section("Sound", [
+                "Options → Sound includes Exclusive DAC access and experimental Bit-perfect mode. See the Sound tab for setup and volume precautions.",
                 "A 24-band graphic equalizer with presets, bass and treble, and an auto-preamp that stops clipping.",
                 "A bass booster, a headphone mode for old recordings with a wide split, and Midnight mode for late listening. The Sound page explains them.",
                 "A compressor, a limiter, loudness compensation and levelling, with an A/B compare switch.",
@@ -8541,13 +9314,56 @@ struct MusicAboutView: View {
                 "Music keeps playing after the window is closed.",
             ])
             section("Your files", [
-                "Your music files are never moved, and only Edit tags changes them: it saves tags into MP3 and M4A files. The sound is never changed. Playlists and song details are kept in Library/Application Support/Mizzle Music; album covers in Library/Caches/Mizzle Album Covers.",
+                "Your music files are never moved, and only Edit tags changes them: it saves tags into MP3 and M4A files. The sound is never changed.",
             ])
+            savedFiles
             VStack(alignment: .leading, spacing: 6) {
                 Link("Mizzle Audio on GitHub", destination: URL(string: "https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio")!)
                 Text("Released under the GNU General Public License v3.0. This software comes with no warranty.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var savedFiles: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Where your library is saved").font(.headline)
+            savedFile("Music Library.json", "Where your songs are, playlists, ratings, play counts, watched folders, and edits kept inside Mizzle Audio.",
+                      path: "~/Library/Application Support/Mizzle Music")
+            savedFile("Music Tags.json", "Song details already read from your files, so they needn't be read again.",
+                      path: "~/Library/Application Support/Mizzle Music")
+            savedFile("Album covers", "Small copies of your covers. They can be made again with Get all covers.",
+                      path: "~/Library/Caches/Mizzle Album Covers")
+            Text("To back up your library, copy the Mizzle Music folder. Quit Mizzle Audio before you move, replace or delete anything in it: the app saves its own copy when it quits.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func savedFile(_ name: String, _ about: String, path: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).fontWeight(.medium)
+                Text(about).fixedSize(horizontal: false, vertical: true)
+                Text(path).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button("Show in Finder") { showFolder(path, selecting: name) }
+                .controlSize(.small)
+        }
+    }
+
+    /// Shows the file in its folder, or just the folder. Before anything is saved there, Finder has nothing to show.
+    private func showFolder(_ path: String, selecting name: String) {
+        let folder = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+        let file = folder.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: file.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        } else if FileManager.default.fileExists(atPath: folder.path) {
+            NSWorkspace.shared.open(folder)
+        } else {
+            NSSound.beep()
         }
     }
 
@@ -8567,6 +9383,18 @@ struct MusicAboutView: View {
 
     private var soundHelp: some View {
         VStack(alignment: .leading, spacing: 16) {
+            section("Exclusive DAC access", [
+                "In Options → Sound, select a wired output by name and enable Exclusive DAC access. Other apps can still use other outputs. Your effects remain available.",
+                "Pausing or closing the window keeps the device reserved. Switch off exclusive access or quit to release it. Both modes start off each time you launch Mizzle."
+            ])
+            section("Bit-perfect mode (experimental)", [
+                "Lower your hardware volume first. This mode bypasses Mizzle’s volume control, limiter, EQ and other effects. Use an independent volume control. Switching modes pauses playback.",
+                "With exclusive USB access on, enable Bit-perfect mode and press Play. Choose stereo lossless PCM, FLAC or ALAC. By default the track and DAC rates must match.",
+                "Allow sample-rate conversion when required lets a 44.1 kHz track play on a 48 kHz DAC. The player shows Resampled and both rates. These tracks are not bit-perfect. Matching tracks stay direct. Leaving Bit-perfect mode resets the option.",
+                "Playback uses a direct path at normal speed. Crossfade, Party Mode and music alarms are unavailable. Mute pauses playback. Turn this mode off to use your saved sound settings.",
+                "The status shows the source format and checks the output route. Processing inside the device cannot be verified."
+            ])
+            Divider()
             Text("These are on the Equalizer tab. Midnight is on the Player tab too.")
                 .font(.callout).foregroundStyle(.secondary)
             soundRows(MusicSoundHelp.effects)
@@ -8842,7 +9670,7 @@ enum SongTags {
         case mp4([MP4.Item])
     }
 
-    enum CoverChange {
+    enum CoverChange: Equatable {
         case keep
         case set(Data)
         case remove
@@ -8860,7 +9688,15 @@ enum SongTags {
             if case .keep = cover { return fields.isEmpty && extras.isEmpty && added.isEmpty }
             return false
         }
+        /// Whether both ask for the same edit (not for undo).
+        func sameEdit(as other: Changes) -> Bool {
+            restore == nil && other.restore == nil && fields == other.fields && extras == other.extras
+                && added == other.added && cover == other.cover
+        }
     }
+
+    /// Every save and undo runs here, one after another, so two can never work on the same song at once.
+    static let queue = DispatchQueue(label: "mizzle.tags.write", qos: .userInitiated)
 
     static func canWrite(_ url: URL) -> Bool {
         ["mp3", "m4a", "m4b"].contains(url.pathExtension.lowercased())
