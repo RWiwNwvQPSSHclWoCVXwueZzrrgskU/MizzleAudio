@@ -8794,6 +8794,7 @@ struct MusicEqualizerView: View {
 
 private struct ExclusiveOutputControl: View {
     @ViewState private var confirmDirect = false
+    @ViewState private var escapeMonitor: Any?
     @ObservedObject var player: MusicPlayer
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -8819,6 +8820,17 @@ private struct ExclusiveOutputControl: View {
             } message: {
                 Text("Full digital level bypasses Mizzle’s volume and limiter. Only continue with an independent volume control turned down. Playback pauses until you press Play. Music alarms are disabled in this mode.")
             }
+            // Return is given to Cancel above, so the alert no longer answers Escape by itself.
+            .onChange(of: confirmDirect) { showing in
+                stopWatchingEscape()
+                guard showing else { return }
+                escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    guard event.keyCode == 53 else { return event }
+                    confirmDirect = false
+                    return nil
+                }
+            }
+            .onDisappear { stopWatchingEscape() }
             Toggle("Allow sample-rate conversion when required", isOn: Binding(
                 get: { player.allowRateConversion },
                 set: { player.setRateConversion($0) }
@@ -8833,6 +8845,11 @@ private struct ExclusiveOutputControl: View {
                      : "EQ and effects bypassed. Device processing cannot be verified.").font(.caption)
             }
         }
+    }
+
+    private func stopWatchingEscape() {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
     }
 }
 

@@ -11,7 +11,7 @@ APP_NAME="Mizzle Audio"
 EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
 SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift)
-VERSION="1.6.2"
+VERSION="1.6.3"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do

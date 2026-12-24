@@ -1,4 +1,4 @@
-## Mizzle Audio 1.6.2
+## Mizzle Audio 1.6.3
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -138,6 +138,10 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What’s new in 1.6.3
+
+- Escape now closes the bit-perfect warning without turning the mode on, the same as Cancel.
 
 ### What’s new in 1.6.2
 
