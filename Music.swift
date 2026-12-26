@@ -1113,8 +1113,8 @@ final class MusicPlayer: ObservableObject {
     @Published var outputUID: String = UserDefaults.standard.string(forKey: "musicOutputUID") ?? ""
     @Published var outputDevices: [AudioOutput] = []
     @Published private(set) var reservedOutput: AudioOutput?
-    /// True while the music is going to an AirPlay speaker or TV.
-    @Published private(set) var airPlayOn = false
+    /// True while the music is going out wirelessly: AirPlay, or Bluetooth headphones and speakers.
+    @Published private(set) var wirelessOn = false
     /// Set by "Find AirPlay Speakers" until one is picked in the Mac's Sound settings.
     private var awaitingAirPlay = false
     @Published private(set) var exclusiveStatus = "Select a wired output by name to reserve it."
@@ -1243,6 +1243,8 @@ enum AudioOutputs {
         var out: [AudioOutput] = []
         for id in ids {
             guard hasOutput(id), let uid = text(id, kAudioDevicePropertyDeviceUID), let name = text(id, kAudioObjectPropertyName) else { continue }
+            // macOS makes this one for the app itself, to follow the Mac's own choice
+            if name.hasPrefix("CADefaultDeviceAggregate") { continue }
             out.append(AudioOutput(id: uid, name: name, deviceID: id, transport: ExclusiveDevice.transport(id)))
         }
         return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1896,8 +1898,8 @@ extension MusicPlayer {
     fileprivate func outputMayHaveChanged() {
         guard profilesReady, let now = activeOutput() else { return }
         if activeOutputName != now.name { activeOutputName = now.name }
-        let wireless = now.transport == "AirPlay"
-        if airPlayOn != wireless { airPlayOn = wireless }
+        let wireless = now.transport == "AirPlay" || now.transport == "Bluetooth"
+        if wirelessOn != wireless { wirelessOn = wireless }
         guard perOutput, now.id != profileKey else { return }
         var saved = savedProfiles()
         if let old = profileKey { saved[old] = currentProfile() }
@@ -5831,7 +5833,7 @@ final class VisualizerWindowController: NSObject {
 /// The AirPlay button on the player: where the music plays, and a way to find AirPlay speakers.
 struct MusicOutputMenu: View {
     @ObservedObject var player: MusicPlayer
-    let tint: Color
+    var size: Double = 13
 
     var body: some View {
         Menu {
@@ -5851,9 +5853,12 @@ struct MusicOutputMenu: View {
                 Button("Find AirPlay Speakers…") { player.findAirPlay() }
             }
         } label: {
-            Image(systemName: "airplayaudio").foregroundStyle(player.airPlayOn ? tint : Color.secondary)
+            Image(systemName: "airplayaudio").font(.system(size: size))
+                .foregroundStyle(player.wirelessOn ? Color.accentColor : Color.secondary)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)             // the borderless style ignores the size and colour above
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("AirPlay and output: " + player.activeOutputName)
@@ -5865,6 +5870,8 @@ struct MusicOutputMenu: View {
 struct MusicNowPlayingView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("musicTintFromArt") private var tintFromArt = true
+    /// The size of the play and volume buttons, chosen in Options.
+    @AppStorage("musicPlayerButtonScale") private var buttonScale = 1.0
     @ViewState private var showQueue = true
     @ViewState private var showTechnical = true
 
@@ -5990,26 +5997,38 @@ struct MusicNowPlayingView: View {
         }
     }
 
+    /// At the size chosen in Options, or the largest that fits a narrow window.
     private var transport: some View {
-        HStack(spacing: 18) {
-            Button { player.shuffle.toggle() } label: { Image(systemName: "shuffle").foregroundStyle(player.shuffle ? accent : Color.secondary) }.help("Shuffle")
-            Button { player.previous() } label: { Image(systemName: "backward.fill").font(.title2) }
+        ViewThatFits(in: .horizontal) {
+            transportButtons(buttonScale)
+            if buttonScale > 1.4 { transportButtons(1.4) }
+            transportButtons(1)
+        }
+    }
+
+    private func transportButtons(_ scale: Double) -> some View {
+        let small = Font.system(size: 13 * scale), medium = Font.system(size: 17 * scale)
+        return HStack(spacing: 18 * scale) {
+            Button { player.shuffle.toggle() } label: { Image(systemName: "shuffle").font(small).foregroundStyle(player.shuffle ? accent : Color.secondary) }.help("Shuffle")
+            Button { player.previous() } label: { Image(systemName: "backward.fill").font(medium) }
             Button { player.togglePlay() } label: {
                 Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 48)).symbolRenderingMode(.hierarchical).foregroundStyle(accent)
+                    .font(.system(size: 48 * scale)).symbolRenderingMode(.hierarchical).foregroundStyle(accent)
             }
             .keyboardShortcut(.space, modifiers: [])
-            Button { player.next() } label: { Image(systemName: "forward.fill").font(.title2) }
-            Button { player.repeatAll.toggle() } label: { Image(systemName: "repeat").foregroundStyle(player.repeatAll ? accent : Color.secondary) }.help("Repeat playlist")
+            Button { player.next() } label: { Image(systemName: "forward.fill").font(medium) }
+            Button { player.repeatAll.toggle() } label: { Image(systemName: "repeat").font(small).foregroundStyle(player.repeatAll ? accent : Color.secondary) }.help("Repeat playlist")
         }
         .buttonStyle(.borderless)
         .disabled(player.tracks.isEmpty && player.nowPlaying == nil)
+        .fixedSize()
     }
 
     private var volumeRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 8 * buttonScale) {
             Button { player.muted.toggle() } label: {
-                Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.fill").foregroundStyle(player.muted ? .red : .secondary)
+                Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.fill")
+                    .font(.system(size: 13 * buttonScale)).foregroundStyle(player.muted ? .red : .secondary)
             }.buttonStyle(.borderless)
             if player.directMode {
                 VStack(alignment: .leading, spacing: 1) {
@@ -6018,9 +6037,10 @@ struct MusicNowPlayingView: View {
                 }
             } else {
                 Slider(value: $player.volume, in: 0...1).disabled(player.muted)
+                    .controlSize(buttonScale > 1.4 ? .large : buttonScale > 1 ? .regular : .small)
             }
-            Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary)
-            MusicOutputMenu(player: player, tint: accent).padding(.leading, 6)
+            Image(systemName: "speaker.wave.3.fill").font(.system(size: 13 * buttonScale)).foregroundStyle(.secondary)
+            MusicOutputMenu(player: player, size: 13 * buttonScale).padding(.leading, 6)
         }
         .controlSize(.small)
     }
@@ -7571,7 +7591,7 @@ struct MusicLibraryTransport: View {
             }
             .buttonStyle(.borderless)
             .disabled(player.tracks.isEmpty && player.nowPlaying == nil)
-            if everything { MusicOutputMenu(player: player, tint: accent) }
+            if everything { MusicOutputMenu(player: player) }
         }
         .fixedSize()
         .padding(.horizontal, 6)
@@ -8976,6 +8996,7 @@ struct MusicOptionsView: View {
     @AppStorage("musicVisualStyle") private var visualStyle = MusicVisualStyle.bars.rawValue
     @AppStorage("musicPalette") private var visualPalette = MusicPalette.auto.rawValue
     @AppStorage("musicTintFromArt") private var tintFromArt = true
+    @AppStorage("musicPlayerButtonScale") private var playerButtonScale = 1.0
     @AppStorage("showMenuBarIcon") private var menuBarIcon = true
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
@@ -9046,6 +9067,12 @@ struct MusicOptionsView: View {
                         .disabled(player.customAccent == nil)
                 }
                 .help("A colour for Mizzle Audio's own highlights, the progress bar, the play button and the cover gradient. Doesn't change the macOS title bar.")
+                Picker("Buttons on the Player", selection: $playerButtonScale) {
+                    Text("Standard").tag(1.0)
+                    Text("Large").tag(1.4)
+                    Text("Extra large").tag(1.8)
+                }
+                .help("The size of the play, volume and AirPlay buttons on the Player tab.")
                 Toggle("Also tint the window background", isOn: $player.tintBackground)
                     .disabled(player.customAccent == nil)
                     .help("Adds a gentle wash of the accent colour to the main window. Needs a custom accent colour above; otherwise the window follows macOS.")

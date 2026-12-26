@@ -1,4 +1,4 @@
-## Mizzle Audio 1.7.1
+## Mizzle Audio 1.7.2
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -138,6 +138,13 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.7.2
+
+- **Bigger buttons on the Player**: choose Standard, Large or Extra large in Options, under Look. It covers the
+  play, volume and AirPlay buttons. In a narrow window they shrink to fit.
+- The AirPlay button lights up while the music goes to AirPlay or Bluetooth, and is grey otherwise.
+- The list of outputs no longer shows one that macOS makes for its own use.
 
 ### What's new in 1.7.1
 
