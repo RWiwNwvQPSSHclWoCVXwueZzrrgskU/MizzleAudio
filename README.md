@@ -1,4 +1,4 @@
-## Mizzle Audio 1.6.3
+## Mizzle Audio 1.7
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -138,6 +138,14 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.7
+
+- An **AirPlay button** beside the volume on the Player. It lists your speakers, headphones and DACs, and
+  **Find AirPlay Speakers** opens the Mac's Sound settings, where AirPlay speakers and TVs are picked.
+  The music moves over once you choose one.
+- AirPlay can't be used with Exclusive DAC access or Bit-perfect mode. The button offers to turn them off.
+- AirPlay speakers play about two seconds behind, so the visuals run a little ahead of the sound.
 
 ### What’s new in 1.6.3
 

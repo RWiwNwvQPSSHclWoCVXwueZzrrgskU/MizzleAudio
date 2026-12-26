@@ -1113,6 +1113,10 @@ final class MusicPlayer: ObservableObject {
     @Published var outputUID: String = UserDefaults.standard.string(forKey: "musicOutputUID") ?? ""
     @Published var outputDevices: [AudioOutput] = []
     @Published private(set) var reservedOutput: AudioOutput?
+    /// True while the music is going to an AirPlay speaker or TV.
+    @Published private(set) var airPlayOn = false
+    /// Set by "Find AirPlay Speakers" until one is picked in the Mac's Sound settings.
+    private var awaitingAirPlay = false
     @Published private(set) var exclusiveStatus = "Select a wired output by name to reserve it."
     private var exclusiveTimer: Timer?
     @Published private(set) var directMode = false
@@ -1796,7 +1800,9 @@ extension MusicPlayer {
 
     /// Sends the music to another speaker or headphone set ("" = the Mac's own choice). Playback carries on from the same spot.
     func setOutput(_ uid: String) {
-        guard uid != outputUID, reservedOutput == nil else { return }
+        guard reservedOutput == nil else { return }
+        awaitingAirPlay = false
+        guard uid != outputUID else { return }
         exclusiveStatus = "Exclusive access off."
         outputUID = uid
         UserDefaults.standard.set(uid, forKey: "musicOutputUID")
@@ -1804,11 +1810,33 @@ extension MusicPlayer {
         restartOutput()
     }
 
+    /// macOS only lists an AirPlay speaker for apps once it has been picked in Sound settings, so that is where this
+    /// goes. The music stays where it is until then, rather than jumping to the Mac's own speakers.
+    func findAirPlay() {
+        guard reservedOutput == nil else { return }
+        if macUsesAirPlay {
+            setOutput("")
+        } else {
+            awaitingAirPlay = true
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private var macUsesAirPlay: Bool {
+        AudioOutputs.defaultDevice().map { ExclusiveDevice.transport($0) == "AirPlay" } ?? false
+    }
+
     /// Once the sound has been sent to a chosen device, the system no longer follows the Mac's output, so it is done here.
     /// Also goes back to a chosen device when it is plugged in again.
     fileprivate func followOutput() {
         refreshOutputs()
         if reservedOutput != nil { checkExclusive(); return }
+        if awaitingAirPlay, macUsesAirPlay {
+            awaitingAirPlay = false
+            if !outputUID.isEmpty { setOutput(""); return }
+        }
         guard let used = sentTo, let wanted = activeOutput()?.deviceID, wanted != used else { return }
         restartOutput()
     }
@@ -1868,6 +1896,8 @@ extension MusicPlayer {
     fileprivate func outputMayHaveChanged() {
         guard profilesReady, let now = activeOutput() else { return }
         if activeOutputName != now.name { activeOutputName = now.name }
+        let wireless = now.transport == "AirPlay"
+        if airPlayOn != wireless { airPlayOn = wireless }
         guard perOutput, now.id != profileKey else { return }
         var saved = savedProfiles()
         if let old = profileKey { saved[old] = currentProfile() }
@@ -5798,6 +5828,40 @@ final class VisualizerWindowController: NSObject {
     }
 }
 
+/// The AirPlay button on the player: where the music plays, and a way to find AirPlay speakers.
+struct MusicOutputMenu: View {
+    @ObservedObject var player: MusicPlayer
+    let tint: Color
+
+    var body: some View {
+        Menu {
+            if player.reservedOutput != nil {
+                Text("Exclusive DAC access is on")
+                Button("Turn Off Exclusive DAC Access") { player.changeExclusive(false) }
+            } else {
+                Picker("Play through", selection: Binding(get: { player.outputUID }, set: { player.setOutput($0) })) {
+                    Text("Mac's own choice").tag("")
+                    ForEach(player.outputDevices) { output in Text(output.name + " · " + output.transport).tag(output.id) }
+                    if !player.outputUID.isEmpty && !player.outputDevices.contains(where: { $0.id == player.outputUID }) {
+                        Text("Chosen device (not connected)").tag(player.outputUID)
+                    }
+                }
+                .pickerStyle(.inline)
+                Divider()
+                Button("Find AirPlay Speakers…") { player.findAirPlay() }
+            }
+        } label: {
+            Image(systemName: "airplayaudio").foregroundStyle(player.airPlayOn ? tint : Color.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("AirPlay and output: " + player.activeOutputName)
+        .accessibilityLabel("AirPlay and output")
+        .onAppear { player.refreshOutputs() }
+    }
+}
+
 struct MusicNowPlayingView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("musicTintFromArt") private var tintFromArt = true
@@ -5956,6 +6020,7 @@ struct MusicNowPlayingView: View {
                 Slider(value: $player.volume, in: 0...1).disabled(player.muted)
             }
             Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary)
+            MusicOutputMenu(player: player, tint: accent).padding(.leading, 6)
         }
         .controlSize(.small)
     }
