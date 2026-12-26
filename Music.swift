@@ -7526,6 +7526,58 @@ enum TidySheet: Identifiable {
     }
 }
 
+/// The play controls in the Library, between the view switch and the lock. They use whatever room there is:
+/// all of them, only the main ones, or none in a very narrow window.
+struct MusicLibraryTransport: View {
+    @ObservedObject var player: MusicPlayer
+    @AppStorage("musicTintFromArt") private var tintFromArt = true
+
+    private var accent: Color {
+        tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor : Color.accentColor
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            controls(everything: true)
+            controls(everything: false)
+            Color.clear.frame(width: 0, height: 1)
+        }
+    }
+
+    private func controls(everything: Bool) -> some View {
+        HStack(spacing: 14) {
+            Group {
+                if everything {
+                    Button { player.shuffle.toggle() } label: {
+                        Image(systemName: "shuffle").foregroundStyle(player.shuffle ? accent : Color.secondary)
+                    }
+                    .help("Shuffle").accessibilityLabel("Shuffle")
+                }
+                Button { player.previous() } label: { Image(systemName: "backward.fill") }
+                    .help("Previous").accessibilityLabel("Previous")
+                Button { player.togglePlay() } label: {
+                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 24)).symbolRenderingMode(.hierarchical).foregroundStyle(accent)
+                }
+                .help(player.isPlaying ? "Pause" : "Play").accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+                Button { player.next() } label: { Image(systemName: "forward.fill") }
+                    .help("Next").accessibilityLabel("Next")
+                if everything {
+                    Button { player.repeatAll.toggle() } label: {
+                        Image(systemName: "repeat").foregroundStyle(player.repeatAll ? accent : Color.secondary)
+                    }
+                    .help("Repeat playlist").accessibilityLabel("Repeat playlist")
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(player.tracks.isEmpty && player.nowPlaying == nil)
+            if everything { MusicOutputMenu(player: player, tint: accent) }
+        }
+        .fixedSize()
+        .padding(.horizontal, 6)
+    }
+}
+
 struct MusicPlaylistView: View {
     @ObservedObject var player: MusicPlayer
     // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
@@ -7821,7 +7873,8 @@ struct MusicPlaylistView: View {
             .labelsHidden()
             .frame(width: 80)
             .help("List or album covers")
-            Spacer()
+            MusicLibraryTransport(player: player)
+                .frame(maxWidth: .infinity)
             lockButton
             if viewMode == 1 {
                 Picker("Sort albums", selection: $albumSort) {
