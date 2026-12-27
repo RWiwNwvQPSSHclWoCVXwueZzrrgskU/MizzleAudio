@@ -48,6 +48,39 @@ struct MusicTrack: Identifiable, Equatable {
     var format: String { url.pathExtension.uppercased() }
 }
 
+/// Track order for the songs of one album, wherever they sit in the playlist.
+enum AlbumOrder {
+    /// By disc, then track number, then file name. Songs with no track number come last in their disc.
+    /// The disc is only known when each one has a folder of its own, such as "CD 2". Other folders make no difference:
+    /// an album gathered from several of them still runs 1, 2, 3.
+    static func sorted(_ tracks: [MusicTrack]) -> [MusicTrack] {
+        guard tracks.count > 1 else { return tracks }
+        var discs: [String: Int] = [:]
+        let keyed = tracks.map { (t: MusicTrack) -> (track: MusicTrack, disc: Int, number: Int, file: String) in
+            let folder = t.url.deletingLastPathComponent().lastPathComponent
+            let number = disc(inFolder: folder, known: &discs)
+            return (t, number, t.number > 0 ? t.number : Int.max, t.url.lastPathComponent)
+        }
+        return keyed.sorted { a, b in
+            if a.disc != b.disc { return a.disc < b.disc }
+            if a.number != b.number { return a.number < b.number }
+            return a.file.localizedStandardCompare(b.file) == .orderedAscending
+        }.map { $0.track }
+    }
+
+    /// 2 for "CD 2", "Disc2" or "Greatest Hits (Disc 2)", and 0 when the name doesn't end by saying.
+    static func disc(inFolder name: String, known: inout [String: Int]) -> Int {
+        if let found = known[name] { return found }
+        var number = 0
+        let pattern = "(?i)(?<![a-z])(?:cd|disc|disk)[ _.#-]*([0-9]{1,2})[)\\] ]*$"
+        if let range = name.range(of: pattern, options: .regularExpression) {
+            number = Int(name[range].filter { $0.isASCII && $0.isNumber }) ?? 0
+        }
+        known[name] = number
+        return number
+    }
+}
+
 /// The part of a song's tags that is kept between runs.
 struct CachedTag: Codable {
     var t: String?
@@ -3598,6 +3631,17 @@ extension MusicPlayer {
     func moveToBottom(_ ids: Set<UUID>) {
         guard !stopped(libraryLocked) else { return }
         tracks = tracks.filter { !ids.contains($0.id) } + tracks.filter { ids.contains($0.id) }
+        invalidatePreload()
+    }
+
+    /// The same two for a whole album: the songs go in the order given, not the playlist's.
+    func playNext(inOrder ids: [UUID]) {
+        queue.insert(contentsOf: Self.pick(ids, from: tracks) { $0.id }, at: 0)
+        invalidatePreload()
+    }
+
+    func enqueue(inOrder ids: [UUID]) {
+        queue += Self.pick(ids, from: tracks) { $0.id }
         invalidatePreload()
     }
 
@@ -7755,7 +7799,9 @@ struct MusicPlaylistView: View {
     /// Opens the tag editor for these songs, in the order they are listed.
     private func editTags(_ ids: Set<UUID>, wholeAlbum: Bool = false) {
         guard !player.libraryLocked else { return }
-        let songs = shown.filter { ids.contains($0.id) && !$0.missing && !$0.temporary }
+        var songs = shown.filter { ids.contains($0.id) && !$0.missing && !$0.temporary }
+        // In the order they are listed, because the editor can number them from 1.
+        if viewMode == 1 { songs = AlbumOrder.sorted(songs) }
         if !songs.isEmpty { editing = TagEditRequest(tracks: songs, wholeAlbum: wholeAlbum) }
     }
 
@@ -7779,24 +7825,36 @@ struct MusicPlaylistView: View {
                     browseBanner
                     Divider()
                 }
-                if viewMode == 1 {
-                    albumArea
-                } else {
-                    HStack(spacing: 0) {
-                        VStack(spacing: 0) {
+                GeometryReader { area in
+                    let editing = showInlineEditor && !player.libraryLocked
+                    VStack(spacing: 0) {
+                        if viewMode == 1 {
+                            albumArea
+                        } else {
                             header
                             Divider()
                             list
                         }
-                        if showInlineEditor && !player.libraryLocked {
-                            Divider()
-                            MusicInlineTagPanel(player: player, tracks: shown.filter { selection.contains($0.id) })
-                                .id(selectionFingerprint)
-                                .frame(width: 320)
-                                .background(Color.secondary.opacity(0.06))
+                    }
+                    // Beside the songs where there is room. In a narrower window it lies over the right-hand columns,
+                    // so that it can never end up outside the window.
+                    .padding(.trailing, editing && area.size.width >= 860 ? 321 : 0)
+                    .frame(width: area.size.width, height: area.size.height)
+                    .overlay(alignment: .trailing) {
+                        // In the album view too: the Edit button is there in both.
+                        if editing {
+                            HStack(spacing: 0) {
+                                Divider()
+                                MusicInlineTagPanel(player: player, tracks: shown.filter { selection.contains($0.id) })
+                                    .id(selectionFingerprint)
+                                    .frame(width: 320)
+                            }
+                            .background(Color(nsColor: .windowBackgroundColor))
                         }
                     }
                 }
+                // Songs chosen in one album don't stay chosen, out of sight, in the next.
+                .onChange(of: openAlbum) { _ in selection = [] }
                 Divider()
                 queueSection
                 Divider()
@@ -8008,7 +8066,7 @@ struct MusicPlaylistView: View {
                 }
                 .toggleStyle(.button)
                 .fixedSize()
-                .help("Show the tag editor beside the list")
+                .help("Show the tag editor beside the songs")
             }
             Menu {
                 ForEach(MusicSortKey.allCases) { key in
@@ -8142,8 +8200,10 @@ struct MusicPlaylistView: View {
     private struct AlbumGroup: Identifiable {
         let id: String            // the album name ("" for songs with no album)
         let artist: String
-        let tracks: [MusicTrack]
+        let tracks: [MusicTrack]  // as they sit in the playlist
         var title: String { id.isEmpty ? "Unknown album" : id }
+        /// The songs in track order. Worked out when it is needed, not for every cover on the wall.
+        var inOrder: [UUID] { AlbumOrder.sorted(tracks).map(\.id) }
     }
 
     private var albums: [AlbumGroup] {
@@ -8286,13 +8346,13 @@ extension MusicPlaylistView {
             let near = all[max(0, i - 20)..<min(all.count, i + 21)]
             player.prefetchTracks(Array(near.flatMap(\.tracks).prefix(800)))
         }
-        .onTapGesture(count: 2) { player.playList(album.tracks.map(\.id)) }
+        .onTapGesture(count: 2) { player.playList(album.inOrder) }
         .onTapGesture { openAlbum = album.id }
         .help("\(album.title) \u{00B7} \(album.tracks.count) song\(album.tracks.count == 1 ? "" : "s"). Click to open, double-click to play.")
         .contextMenu {
-            Button("Play album") { player.playList(album.tracks.map(\.id)) }
-            Button("Play next") { player.playNext(ids) }
-            Button("Add to queue") { player.enqueue(ids) }
+            Button("Play album") { player.playList(album.inOrder) }
+            Button("Play next") { player.playNext(inOrder: album.inOrder) }
+            Button("Add to queue") { player.enqueue(inOrder: album.inOrder) }
             Button("Show songs") { openAlbum = album.id }
             Button("Edit the album's tags\u{2026}") { editTags(ids, wholeAlbum: true) }
                 .disabled(player.libraryLocked)
@@ -8303,6 +8363,9 @@ extension MusicPlaylistView {
 
     private func albumDetail(_ album: AlbumGroup) -> some View {
         let total = album.tracks.reduce(0) { $0 + $1.duration }
+        let songs = memo.get("openAlbum", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(player.lazyMode)|\(album.id)") {
+            AlbumOrder.sorted(album.tracks)
+        }
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
                 Button { openAlbum = nil } label: { Label("Albums", systemImage: "chevron.left") }
@@ -8314,10 +8377,10 @@ extension MusicPlaylistView {
                     Text("\(album.tracks.count) song\(album.tracks.count == 1 ? "" : "s") \u{00B7} \(musicTime(total))")
                         .font(.footnote).foregroundStyle(.secondary)
                     HStack {
-                        Button { player.playList(album.tracks.map(\.id)) } label: { Label("Play", systemImage: "play.fill") }
+                        Button { player.playList(songs.map(\.id)) } label: { Label("Play", systemImage: "play.fill") }
                         Button { player.playList(album.tracks.map(\.id).shuffled()) } label: { Label("Shuffle", systemImage: "shuffle") }
-                        Button("Add to queue") { player.enqueue(Set(album.tracks.map(\.id))) }
-                        Button("Edit tags\u{2026}") { editTags(Set(album.tracks.map(\.id)), wholeAlbum: true) }
+                        Button("Add to queue") { player.enqueue(inOrder: songs.map(\.id)) }
+                        Button("Edit album tags\u{2026}") { editTags(Set(album.tracks.map(\.id)), wholeAlbum: true) }
                             .disabled(player.libraryLocked)
                     }
                     .controlSize(.small)
@@ -8328,7 +8391,7 @@ extension MusicPlaylistView {
             .padding(12)
             Divider()
             List(selection: $selection) {
-                ForEach(album.tracks) { t in rowView(t) }
+                ForEach(songs) { t in rowView(t) }
             }
             .listStyle(.inset)
             .onDeleteCommand {

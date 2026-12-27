@@ -290,6 +290,7 @@ final class PartyMode: NSObject, ObservableObject {
             return a.album.title.localizedStandardCompare(b.album.title) == .orderedAscending
         }
         albums = list.map { $0.album }
+        grouping += 1
         albumOfTrack = owner
         if let open = openAlbum, groups[open] == nil { openAlbum = nil }
         search()
@@ -310,8 +311,16 @@ final class PartyMode: NSObject, ObservableObject {
         if playingAlbum != now { playingAlbum = now }
     }
 
+    private let memo = MusicViewMemo()
+    private var grouping = 0         // goes up each time the albums are put together again
+
+    /// The album's songs in track order, kept until the albums are put together again.
+    func songs(of album: PartyAlbum) -> [MusicTrack] {
+        memo.get("songs", key: "\(grouping)|\(album.id)") { AlbumOrder.sorted(album.tracks) }
+    }
+
     func play(_ album: PartyAlbum) {
-        MusicPlayer.shared.playList(album.tracks.filter { !$0.missing }.map { $0.id })
+        MusicPlayer.shared.playList(songs(of: album).filter { !$0.missing }.map { $0.id })
         openAlbum = album.id
     }
 
@@ -512,13 +521,13 @@ struct PartyAlbumPage: View {
             if !album.artist.isEmpty { Text(album.artist).font(.title3).foregroundStyle(.secondary).lineLimit(1) }
             HStack(spacing: 12) {
                 Button { party.play(album) } label: { Label("Play album", systemImage: "play.fill") }
-                Button { player.enqueue(Set(album.tracks.map { $0.id })) } label: { Label("Play it later", systemImage: "text.badge.plus") }
+                Button { player.enqueue(inOrder: party.songs(of: album).map { $0.id }) } label: { Label("Play it later", systemImage: "text.badge.plus") }
                 if !player.queue.isEmpty { Text("\(player.queue.count) up next").foregroundStyle(.secondary) }
             }
             .controlSize(.large)
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(album.tracks) { t in row(t) }
+                    ForEach(party.songs(of: album)) { t in row(t) }
                 }
             }
         }

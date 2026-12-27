@@ -1,4 +1,4 @@
-## Mizzle Audio 1.7.2
+## Mizzle Audio 1.7.3
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -138,6 +138,14 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.7.3
+
+- **Albums show and play in track order**, whatever order the songs are in the playlist. Songs with the same number go by
+  file name, and songs with no number come last. Discs in folders of their own, such as "CD 1" and "CD 2", stay in order.
+- Party mode does the same. The order of your playlist isn't changed.
+- The **Edit** button now works in an album too: click it, then a song, and the tag editor opens beside the songs.
+  Before, it only worked in the list, and in a narrow window the editor could open out of sight. The button that edits every song at once is now called **Edit album tags**.
 
 ### What's new in 1.7.2
 
