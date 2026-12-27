@@ -1,4 +1,4 @@
-## Mizzle Audio 1.7.3
+## Mizzle Audio 1.7.4
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -138,6 +138,16 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.7.4
+
+- **Audio details** on the Player now shows the song's **location** as well as its file name, starting from the drive or
+  your home folder, with a button that shows it in Finder.
+- Audio details is off to start with, and stays the way you leave it.
+- A **play button beside every song** in the Library, in the list and in albums. It pauses the song that is playing.
+  Double-clicking a song still works.
+- The buttons on the Player are **Large** to start with. A size you have already chosen in Options is kept.
+- **Bigger covers on the Player**, in their own shape. A wide picture no longer runs under the text beside it.
 
 ### What's new in 1.7.3
 

@@ -974,6 +974,7 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var tracks: [MusicTrack] = [] { didSet { tracksRevision &+= 1; scheduleSave() } }
     /// Goes up by one every time `tracks` changes, so views can keep sorted and grouped copies until it does.
     private(set) var tracksRevision = 0
+    fileprivate var lastRowPlay: (id: UUID?, at: Double) = (nil, 0)     // for the play buttons beside the songs
     @Published private(set) var playlists: [PlaylistData] = []
     @Published private(set) var activePlaylistID: UUID?
     @Published private(set) var queue: [MusicTrack] = []
@@ -3364,6 +3365,15 @@ extension MusicPlayer {
         return ids.compactMap { found[$0] }
     }
 
+    /// The play button beside a song: starts it, or pauses and carries on if it is the one playing. The second click
+    /// of a double-click is ignored, or it would pause the song that the first one had just started.
+    func playFromRow(_ id: UUID) {
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { lastRowPlay = (id, now) }
+        if lastRowPlay.id == id && now - lastRowPlay.at < 0.5 { return }
+        if nowPlaying?.id == id { togglePlay() } else { play(id) }
+    }
+
     /// Plays these songs now, in this order: the first starts, the rest go into the queue.
     func playList(_ ids: [UUID]) {
         let chosen = Self.pick(ids, from: tracks) { $0.id }
@@ -5702,6 +5712,23 @@ struct MusicAudioInfoView: View {
     }
 }
 
+/// The folder a song is in, written the way you would follow it: "Home \u{203A} Music \u{203A} Tycho", or starting with the drive's name.
+enum MusicFolderName {
+    static func shown(_ file: URL, home: String = NSHomeDirectory()) -> String {
+        let folder = file.deletingLastPathComponent().path
+        var parts = folder.split(separator: "/").map(String.init)
+        let homeParts = home.split(separator: "/").map(String.init)
+        if !homeParts.isEmpty && parts.starts(with: homeParts) {
+            parts = ["Home"] + parts.dropFirst(homeParts.count)
+        } else if parts.first == "Volumes" && parts.count > 1 {
+            parts.removeFirst()
+        } else {
+            parts.insert("This Mac", at: 0)
+        }
+        return parts.joined(separator: " \u{203A} ")
+    }
+}
+
 /// One line of audio information, passed back from a background task.
 struct AudioFact: Sendable {
     let title: String
@@ -5911,24 +5938,51 @@ struct MusicOutputMenu: View {
     }
 }
 
+/// How big the cover on the Player is: its own shape, as large as the window leaves room for beside the text.
+enum CoverSize {
+    static let tallest: CGFloat = 300, widest: CGFloat = 420, smallest: CGFloat = 200
+
+    static func fitting(shape: CGFloat, pageWidth: CGFloat) -> CGSize {
+        let shape = min(1.8, max(0.7, shape))             // anything longer or taller than this is cropped a little
+        let room = pageWidth - 72                         // inside the margins
+        let width = min(widest, max(smallest, min(room * 0.42, room - 302)))
+        let height = min(tallest, width / shape)
+        return CGSize(width: (height * shape).rounded(), height: height.rounded())
+    }
+}
+
 struct MusicNowPlayingView: View {
     @ObservedObject var player: MusicPlayer
     @AppStorage("musicTintFromArt") private var tintFromArt = true
     /// The size of the play and volume buttons, chosen in Options.
-    @AppStorage("musicPlayerButtonScale") private var buttonScale = 1.0
+    @AppStorage("musicPlayerButtonScale") private var buttonScale = 1.4
     @ViewState private var showQueue = true
-    @ViewState private var showTechnical = true
+    @AppStorage("musicShowAudioDetails") private var showTechnical = false     // off until it is asked for, then remembered
+
+    /// Width over height of the last cover. Kept while the next song's cover loads, so the page doesn't jump about.
+    @ViewState private var coverShape: CGFloat = 1
 
     private var accent: Color {
         tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor : Color.accentColor
     }
 
     var body: some View {
+        GeometryReader { area in page(cover: CoverSize.fitting(shape: coverShape, pageWidth: area.size.width)) }
+            .onAppear { noteShape(player.nowArtwork) }
+            .onChange(of: player.nowArtwork) { image in noteShape(image) }
+    }
+
+    private func noteShape(_ image: NSImage?) {
+        guard let size = image?.size, size.width > 0, size.height > 0 else { return }
+        coverShape = size.width / size.height
+    }
+
+    private func page(cover: CGSize) -> some View {
         ScrollView {
             VStack(spacing: 16) {
                 HStack(alignment: .top, spacing: 22) {
-                    artwork
-                        .frame(width: 220, height: 220)
+                    artwork(cover)
+                        .frame(width: cover.width, height: cover.height)
                     VStack(alignment: .leading, spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("NOW PLAYING").font(.caption2.weight(.bold)).tracking(1.8).foregroundStyle(accent)
@@ -5942,7 +5996,7 @@ struct MusicNowPlayingView: View {
                         if let t = player.nowPlaying, !player.privacyMasked {
                             HStack(spacing: 9) {
                                 MusicStars(rating: t.rating) { n in player.setRating(n, for: [t.id]) }
-                                if t.plays > 0 { Text("\(t.plays) plays").font(.caption).foregroundStyle(.secondary) }
+                                if t.plays > 0 { Text("\(t.plays) play\(t.plays == 1 ? "" : "s")").font(.caption).foregroundStyle(.secondary) }
                             }
                             MusicAudioInfoView(track: t)
                         } else if player.nowPlaying == nil {
@@ -5952,7 +6006,7 @@ struct MusicNowPlayingView: View {
                         transport
                         volumeRow
                     }
-                    .frame(maxWidth: .infinity, minHeight: 220, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: cover.height, alignment: .leading)
                 }
                 .padding(18)
                 .background {
@@ -5994,10 +6048,28 @@ struct MusicNowPlayingView: View {
                 }
                 .font(.caption)
                 if showTechnical, let t = player.nowPlaying, !player.privacyMasked {
-                    HStack {
-                        Label("Source file", systemImage: "doc.audio")
-                        Spacer()
-                        Text(t.url.lastPathComponent).lineLimit(1).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top) {
+                            Label { Text("Source file") } icon: { Image(systemName: "music.note").frame(width: 16) }.fixedSize()
+                            Spacer(minLength: 12)
+                            Text(t.url.lastPathComponent).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                                .textSelection(.enabled).help(t.url.lastPathComponent)
+                        }
+                        // A song from an attachment plays from a private temporary copy, so its place means nothing.
+                        if !t.temporary {
+                            HStack(alignment: .top) {
+                                Label { Text("Location") } icon: { Image(systemName: "folder").frame(width: 16) }.fixedSize()
+                                Spacer(minLength: 12)
+                                Text(MusicFolderName.shown(t.url)).lineLimit(3).truncationMode(.middle)
+                                    .multilineTextAlignment(.trailing).foregroundStyle(.secondary)
+                                    .textSelection(.enabled).help(t.url.deletingLastPathComponent().path)
+                                Button { NSWorkspace.shared.activateFileViewerSelecting([t.url]) } label: {
+                                    Image(systemName: "magnifyingglass.circle")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Show in Finder")
+                            }
+                        }
                     }
                     .font(.caption)
                     .padding(10)
@@ -6011,7 +6083,7 @@ struct MusicNowPlayingView: View {
         }
     }
 
-    private var artwork: some View {
+    private func artwork(_ size: CGSize) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [accent.opacity(0.35), Color.black.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing))
             TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !player.isPlaying)) { context in
@@ -6024,6 +6096,7 @@ struct MusicNowPlayingView: View {
                             .font(.system(size: 72, weight: .light)).foregroundStyle(.white.opacity(0.8))
                     }
                 }
+                .frame(width: size.width - 10, height: size.height - 10)      // so a wide picture can't spill over the text
                 .scaleEffect(player.isPlaying ? 1.015 + 0.012 * sin(phase * 1.1) : 1)
                 .rotationEffect(.degrees(player.isPlaying ? 0.35 * sin(phase * 0.45) : 0))
             }
@@ -6168,14 +6241,32 @@ struct MusicTrackRow: View {
     let isCurrent: Bool
     let isPlaying: Bool
     var art: MusicArtworkCache      // not used for drawing: the list shows no album art
+    var onPlay: (() -> Void)? = nil
     var onPlayNext: (() -> Void)? = nil
+
+    private var playButton: some View {
+        Button { onPlay?() } label: {
+            ZStack {
+                (isCurrent ? Color.accentColor : Color.secondary).opacity(isCurrent ? 0.25 : 0.15)
+                Image(systemName: isCurrent && isPlaying ? "pause.fill" : "play.fill")
+                    .font(.caption)
+                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+            }
+            .frame(width: 24, height: 24)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isCurrent && isPlaying ? "Pause" : "Play this song")
+        .accessibilityLabel(isCurrent && isPlaying ? "Pause" : "Play \(track.title)")
+    }
 
     var body: some View {
         HStack(spacing: 8) {
             Text(track.number > 0 ? "\(track.number)" : "")
                 .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
                 .frame(width: 26, alignment: .trailing)
-            ZStack {
+            if onPlay != nil && !track.missing { playButton } else { ZStack {
                 // No album art in the list: just a note (or a warning for a missing file).
                 Color.secondary.opacity(0.15)
                 Image(systemName: track.missing ? "exclamationmark.triangle.fill" : "music.note")
@@ -6189,7 +6280,7 @@ struct MusicTrackRow: View {
                 }
             }
             .frame(width: 24, height: 24)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .clipShape(RoundedRectangle(cornerRadius: 4)) }
             Text(track.title).lineLimit(1).truncationMode(.tail)
                 .strikethrough(track.missing)
                 .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
@@ -8132,6 +8223,7 @@ struct MusicPlaylistView: View {
     @ViewBuilder
     private func rowView(_ t: MusicTrack, near list: [MusicTrack] = []) -> some View {
         MusicTrackRow(track: t, isCurrent: player.nowPlaying?.id == t.id, isPlaying: player.isPlaying, art: art,
+                      onPlay: { player.playFromRow(t.id) },
                       onPlayNext: { player.playNext(targets(t)) })
             .tag(t.id)
             .contentShape(Rectangle())
@@ -9059,7 +9151,7 @@ struct MusicOptionsView: View {
     @AppStorage("musicVisualStyle") private var visualStyle = MusicVisualStyle.bars.rawValue
     @AppStorage("musicPalette") private var visualPalette = MusicPalette.auto.rawValue
     @AppStorage("musicTintFromArt") private var tintFromArt = true
-    @AppStorage("musicPlayerButtonScale") private var playerButtonScale = 1.0
+    @AppStorage("musicPlayerButtonScale") private var playerButtonScale = 1.4
     @AppStorage("showMenuBarIcon") private var menuBarIcon = true
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
