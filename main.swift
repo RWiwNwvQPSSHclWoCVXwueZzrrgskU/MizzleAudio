@@ -17,6 +17,7 @@ final class AudioAppDelegate: NSObject, NSApplicationDelegate {
         let music = MusicPlayer.shared
         setUpStatusItem()
         MusicAlarmCenter.shared.start()
+        MacRemote.shared.start()                       // only listens if it is turned on in Options
         if UserDefaults.standard.object(forKey: "miniPlayerHotKey") as? Bool ?? true {
             QuickMiniHotKey.shared.setEnabled(true)
         }

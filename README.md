@@ -1,4 +1,4 @@
-## Mizzle Audio 1.7.4
+## Mizzle Audio 1.11.0
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -29,6 +29,17 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
   to look at it; the saved order comes back.
 - Watched folders wait. New songs are added after you unlock.
 - The lock only works inside Mizzle Audio. Finder and other apps can still change your files, so keep a backup.
+
+### iPhone remote
+
+- Control this player from [Mizzle Audio for iPhone](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio-iPhone)
+  0.11.0 or later: see the song and its cover, play, pause, skip, move through a song, shuffle, repeat and volume.
+- Browse on the iPhone and play here: tap an album, song or playlist, and this Mac plays its own copy.
+- Or show this Mac's whole library on the iPhone, with its covers, even when there is no music on the iPhone.
+- Hear this Mac's music on the iPhone itself: the songs are sent over your own Wi-Fi as they are needed.
+- **Off until you turn it on** in Options → iPhone remote. Pair each iPhone once by checking that both show the same number.
+- Both need to be on the same Wi-Fi. Everything between them is encrypted, and nothing goes over the internet.
+- A paired iPhone can play and copy songs already in your library, but can't open other files or change your library. Remove one at any time in Options.
 
 ### Party mode
 
@@ -138,6 +149,12 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.11.0
+
+- **iPhone remote:** use [Mizzle Audio for iPhone](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio-iPhone) 0.11.0 or later to
+  control this Mac, look through its whole library, and play it on either one. Albums can be kept on the iPhone to play away from home.
+- Several iPhones can be paired, each with a name of its own. It's off until you turn it on in Options.
 
 ### What's new in 1.7.4
 

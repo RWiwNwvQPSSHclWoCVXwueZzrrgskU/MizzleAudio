@@ -480,7 +480,7 @@ final class MusicArtworkCache: ObservableObject {
 
     /// The saved cover's JPEG if there is one; otherwise reads the cover from the song, saves it, and returns it.
     /// Songs with no cover are remembered with an empty ".none" file, so they are not read again.
-    private static func coverData(_ url: URL) async -> Data? {
+    static func coverData(_ url: URL) async -> Data? {
         let key = coverKey(for: url)
         let folder = coverFolder
         let saved = folder.appendingPathComponent(key + ".jpg")
@@ -660,7 +660,7 @@ final class MusicArtworkCache: ObservableObject {
         }
     }
 
-    private static func thumbnail(_ data: Data, side: CGFloat = 48) -> NSImage? {
+    static func thumbnail(_ data: Data, side: CGFloat = 48) -> NSImage? {
         guard let source = NSImage(data: data) else { return nil }
         let size = NSSize(width: side, height: side)
         let out = NSImage(size: size)
@@ -3573,6 +3573,16 @@ extension MusicPlayer {
         t.missing = checkExists ? !FileManager.default.fileExists(atPath: path) : false
         if let s = stats[path] { t.rating = s.rating; t.plays = s.plays }
         return t
+    }
+
+    /// Every song in the library: the open playlist's first, then any that are only in another one. For the iPhone remote.
+    func everySong() -> [MusicTrack] {
+        var seen = Set<String>()
+        var all = tracks.filter { !$0.temporary && !$0.missing && seen.insert($0.url.path).inserted }
+        for list in playlists where list.id != activePlaylistID {
+            for path in list.paths where seen.insert(path).inserted { all.append(makeTrack(path: path, checkExists: false)) }
+        }
+        return all
     }
 
     // MARK: Locking the library
@@ -9259,6 +9269,7 @@ struct MusicOptionsView: View {
                     .disabled(!menuBarIcon)
                 Toggle("Notification when the song changes", isOn: $player.notifyOnChange)
             }
+            RemoteOptions(remote: MacRemote.shared)
             Section("Watched folders") {
                 if player.watched.isEmpty {
                     Text("New songs that appear in a watched folder are added to the playlist automatically (checked every 2 minutes).")
@@ -9626,6 +9637,11 @@ struct MusicAboutView: View {
                 "Separate sound settings for each speaker or headphone set, if you want them.",
                 "A live visualiser with spectrum bars and waveform.",
             ])
+            section("iPhone remote", [
+                "Play, pause, skip, move through a song and change the volume from Mizzle Audio for iPhone, on the same Wi-Fi. Turn it on in Options.",
+                "Tap an album, song or playlist on the iPhone and it plays here, from the files in this library.",
+                "Each iPhone is paired once, by checking that both show the same number. Everything they say to each other is encrypted.",
+            ])
             section("Menu bar", [
                 "Click the note icon to show or hide the player; right-click it for play, pause, next, previous, mute, the mini player and Quit.",
                 "Music keeps playing after the window is closed.",
@@ -9648,6 +9664,8 @@ struct MusicAboutView: View {
             savedFile("Music Library.json", "Where your songs are, playlists, ratings, play counts, watched folders, and edits kept inside Mizzle Audio.",
                       path: "~/Library/Application Support/Mizzle Music")
             savedFile("Music Tags.json", "Song details already read from your files, so they needn't be read again.",
+                      path: "~/Library/Application Support/Mizzle Music")
+            savedFile("Paired iPhones.json", "Only if you use the iPhone remote. Keep it private: it is what lets a paired iPhone in.",
                       path: "~/Library/Application Support/Mizzle Music")
             savedFile("Album covers", "Small copies of your covers. They can be made again with Get all covers.",
                       path: "~/Library/Caches/Mizzle Album Covers")

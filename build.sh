@@ -10,8 +10,9 @@ cd "$(dirname "$0")"
 APP_NAME="Mizzle Audio"
 EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
-SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift)
-VERSION="1.7.4"
+SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift
+         RemoteCore.swift RemoteLine.swift MacRemote.swift RemoteOptions.swift)
+VERSION="1.11.0"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -75,12 +76,18 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>27</string>
+    <string>34</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Lets an iPhone you have paired control Mizzle Audio over your own network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mizzle-audio._tcp</string>
+    </array>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
