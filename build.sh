@@ -11,8 +11,9 @@ APP_NAME="Mizzle Audio"
 EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
 SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift
-         RemoteCore.swift RemoteLine.swift MacRemote.swift RemoteOptions.swift)
-VERSION="1.11.0"
+         RemoteCore.swift RemoteLine.swift MacRemote.swift RemoteOptions.swift
+         PlayLog.swift PickButtons.swift LibraryPages.swift)
+VERSION="1.12.5"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do

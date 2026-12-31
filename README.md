@@ -1,4 +1,4 @@
-## Mizzle Audio 1.11.0
+## Mizzle Audio 1.12.5
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -11,7 +11,8 @@ A music player for your own files on your Mac. No streaming, no accounts. It use
 
 ### Playing
 
-- **Playlists**, a **play queue**, shuffle and repeat. Plays **MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF**.
+- **Playlists**, a **play queue**, shuffle and repeat. **Forgotten music** digs out an album you've never played, and
+  **Surprise me** picks any album. Plays **MP3, AAC/M4A, ALAC, FLAC, WAV and AIFF**.
 - Star ratings, play counts, album art, lyrics, and **watched folders** that keep the library up to date.
 - **Track numbers** in the list and mini player, and sorting by track number.
 - A **Genre** button that lists the genres you use and shows just the albums of the one you pick.
@@ -149,6 +150,20 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.12.5
+
+- **Click the artist or album on the Player** to open it in the Library.
+- An **artists page** with covers, beside the album view. Click one to see their albums.
+- **Newest first** in the album view's sorting menu. It goes by the date of each album's files.
+- **Continue listening**, in the Browse menu: mixes and other recordings over 20 minutes that you stopped part way, with how
+  much is left.
+- **Select** several albums, on one page or many, then play them, queue them or add them to a playlist. Command-click starts it too.
+- **Forgotten music** and **Surprise me**, beside Shuffle on the Player and in the Library, as on the iPhone. Forgotten music
+  plays an album you've never played, and once you've played them all, one you haven't heard for a long time. Surprise me
+  plays any album. Both pick from the playlist that is open. In a narrow window the Library leaves them out.
+- The **listening history** has a small file of its own, so saving the library is quicker. What you have moves over by itself.
+  The History tab now comes after Visuals.
 
 ### What's new in 1.11.0
 

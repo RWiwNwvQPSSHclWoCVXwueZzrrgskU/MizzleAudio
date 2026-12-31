@@ -160,7 +160,7 @@ struct PlaylistData: Codable, Identifiable, Equatable {
     var lastUsed: Date?      // when it was last opened, so the ones you go back to come first
 }
 
-/// One song play, for the listening history. Kept with the music library (encrypted when the library is in the vault).
+/// One song play, for the listening history. Kept in a file of its own (see PlayLog).
 struct PlayEvent: Codable, Identifiable, Equatable {
     var id = UUID()
     var path: String
@@ -199,7 +199,7 @@ enum MusicLibraryFile {
     /// What was read from the song files (title, artist, album, length), so it need not be read again.
     static var tagsPlainURL: URL { folder.appendingPathComponent("Music Tags.json") }
     static var tagsEncryptedURL: URL { folder.appendingPathComponent("Music Tags.enc") }
-    static var allURLs: [URL] { [plainURL, encryptedURL, tagsPlainURL, tagsEncryptedURL] }
+    static var allURLs: [URL] { [plainURL, encryptedURL, tagsPlainURL, tagsEncryptedURL, PlayLog.url] }
 
     /// First launch only: brings over the playlists and song details saved by the music player that used to be inside
     /// Mizzle (the plain copies; a library kept encrypted inside a Mizzle vault cannot be read from here).
@@ -308,7 +308,7 @@ struct MusicLibraryData: Codable {
     var eqMemory: [String: [Double]] = [:]
     var customPresets: [String: [Double]] = [:]
     var edits: [String: TrackEdit]? = nil
-    var history: [PlayEvent]? = nil
+    var history: [PlayEvent]? = nil      // only from before 1.12, or if the history's own file can't be written
     var scanRoots: [String]? = nil   // folders the person added, so Rescan source folders can re-walk them
 }
 
@@ -996,8 +996,15 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var sleepEnd: Date?
     @Published private(set) var sleepAtEndOfTrack = false
     @Published private(set) var watched: [WatchedFolder] = [] { didSet { scheduleSave() } }
+    /// Set by the Player to open an artist or album in the Library.
+    @Published var openInLibrary: LibraryPlace?
+    /// Goes up when a long recording is started, finished or taken off the list, so Continue listening is drawn again.
+    @Published private(set) var placesRevision = 0
     /// Listening history, newest first (only recorded while it is switched on).
     @Published private(set) var history: [PlayEvent] = []
+    /// The history has its own file, so the library needn't hold it.
+    private var historyMoved = false
+    private var historyTicket = 0
     /// The songs last saved by the tag editor, with what their tags were before. Kept until Mizzle quits.
     @Published private(set) var undoableSave: [(track: MusicTrack, undo: SongTags.Changes)] = []
     /// How many tag saves or undos are still being written.
@@ -2485,7 +2492,7 @@ extension MusicPlayer {
 
     fileprivate func trackEnded() {
         if let t = nowPlaying {
-            positions[t.url.path] = nil
+            if positions.removeValue(forKey: t.url.path) != nil { placesRevision += 1 }
             if !playCounted { playCounted = true; bumpPlays(t) }
         }
         if sleepAtEndOfTrack {
@@ -3910,15 +3917,45 @@ extension MusicPlayer {
         if let i = tracks.firstIndex(where: { $0.id == t.id }) { tracks[i].plays = s.plays }
         if nowPlaying?.id == t.id { nowPlaying?.plays = s.plays }
         if MusicHistory.isOn {
-            history.insert(PlayEvent(path: t.url.path, title: t.title, artist: t.artist, date: Date()), at: 0)
+            let event = PlayEvent(path: t.url.path, title: t.title, artist: t.artist, date: Date())
+            history.insert(event, at: 0)
             if history.count > MusicHistory.limit { history.removeLast(history.count - MusicHistory.limit) }
+            if !MusicLibraryFile.writesPaused && !MusicLibraryFile.unreadable {
+                MusicLibraryFile.queue.async {
+                    do { try PlayLog.add(event) } catch {
+                        DispatchQueue.main.async { MusicPlayer.shared.errorText = "Your listening history couldn't be saved: \(error.localizedDescription)" }
+                    }
+                }
+            }
         }
         scheduleSave()
     }
 
     func clearHistory() {
         history = []
+        historyTicket += 1
+        historyMoved = true
+        MusicLibraryFile.queue.async { PlayLog.clear() }
         scheduleSave()
+    }
+
+    /// Reads the history in the background, because a long one takes a moment. Songs played meanwhile stay at the top.
+    private func openHistory(with old: [PlayEvent]) {
+        history = old
+        historyMoved = false
+        historyTicket += 1
+        let ticket = historyTicket
+        MusicLibraryFile.queue.async { [weak self] in
+            let (events, moved) = PlayLog.open(with: old, limit: MusicHistory.limit)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.historyTicket == ticket else { return }
+                let known = Set(events.map(\.id))
+                let all = self.history.filter { !known.contains($0.id) } + events
+                self.history = Array(all.prefix(MusicHistory.limit))
+                self.historyMoved = moved
+                if moved && !old.isEmpty { self.scheduleSave() }
+            }
+        }
     }
 
     /// Plays a song from the history: from the open playlist if it is there, otherwise from the first playlist
@@ -3940,8 +3977,56 @@ extension MusicPlayer {
 
     fileprivate func savePositionNow() {
         guard let t = nowPlaying, !t.temporary else { return }
-        if duration > 600 { positions[t.url.path] = clock.position }
+        if duration > 600, positions.updateValue(clock.position, forKey: t.url.path) == nil { placesRevision += 1 }
         scheduleSave()
+    }
+
+    // MARK: Continue listening
+
+    func unfinished() -> [UnfinishedSong] {
+        var places = positions
+        // Where it is now, not where it was at the last save.
+        if let t = nowPlaying, places[t.url.path] != nil { places[t.url.path] = clock.position }
+        return UnfinishedSong.list(tracks, at: places) { stats[$0.url.path]?.lastPlayed }
+    }
+
+    func forgetPlace(_ t: MusicTrack) {
+        guard nowPlaying?.id != t.id, positions.removeValue(forKey: t.url.path) != nil else { return }
+        placesRevision += 1
+        scheduleSave()
+    }
+
+    // MARK: Opening the Library from the Player
+
+    /// Says so instead when the song isn't in the open playlist, because the Library shows only that.
+    func showInLibrary(_ place: LibraryPlace) {
+        let found: Bool
+        switch place {
+        case .artist(let name): found = tracks.contains { ArtistName.key($0.artist) == ArtistName.key(name) }
+        case .album(let name): found = tracks.contains { $0.album == name }
+        }
+        if found { openInLibrary = place } else { errorText = "That isn't in the playlist you have open." }
+    }
+
+    // MARK: Several albums at once
+
+    /// Adds these songs, in this order, to a playlist that isn't open. Ones it already has aren't added again.
+    func put(_ ids: [UUID], inPlaylist id: UUID) -> Bool {
+        guard !stopped(libraryLocked), !libraryHidden, id != activePlaylistID, playlists.contains(where: { $0.id == id }) else { return false }
+        addPaths(Self.pick(ids, from: tracks) { $0.id }.filter { !$0.temporary }.map(\.url.path), toPlaylist: id)
+        return true
+    }
+
+    /// Makes a playlist of these songs without opening it. Returns its name.
+    func newPlaylist(named name: String, songs ids: [UUID]) -> String? {
+        guard !stopped(libraryLocked), !libraryHidden else { return nil }
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var seen = Set<String>()
+        let paths = Self.pick(ids, from: tracks) { $0.id }.filter { !$0.temporary }.map(\.url.path).filter { seen.insert($0).inserted }
+        let list = PlaylistData(name: clean.isEmpty ? "Playlist \(playlists.count + 1)" : clean, paths: paths)
+        playlists.append(list)
+        scheduleSave()
+        return list.name
     }
 
     // MARK: Several playlists
@@ -4311,7 +4396,7 @@ extension MusicPlayer {
         lib.eqMemory = eqMemory
         lib.customPresets = customPresets
         lib.edits = edits.isEmpty ? nil : edits
-        lib.history = history.isEmpty ? nil : history
+        lib.history = historyMoved || history.isEmpty ? nil : Array(history.prefix(1000))
         let encrypted = inVault
         let key = libraryKey
         if encrypted && key == nil { return }
@@ -4436,7 +4521,7 @@ extension MusicPlayer {
         eqMemory = lib.eqMemory
         customPresets = lib.customPresets
         edits = lib.edits ?? [:]
-        history = lib.history ?? []
+        openHistory(with: lib.history ?? [])
         watched = lib.watched
         scanRoots = lib.scanRoots ?? []
         playlists = lib.playlists.isEmpty ? [PlaylistData(name: "Main", paths: [])] : lib.playlists
@@ -4728,10 +4813,10 @@ struct MusicPlayerPanel: View {
                 Picker("", selection: $tab) {
                     Text("Player").tag(0)
                     Text("Library").tag(1)
-                    if historyOn { Text("History").tag(6) }
                     if showLyricsTab { Text("Lyrics").tag(2) }
                     Text("Equalizer").tag(3)
                     Text("Visuals").tag(5)
+                    if historyOn { Text("History").tag(6) }
                     Text("Alarms").tag(7)
                     Text("Options").tag(4)
                 }
@@ -4769,6 +4854,7 @@ struct MusicPlayerPanel: View {
             }
         }
         .frame(minWidth: 600, minHeight: 480)
+        .onChange(of: player.openInLibrary) { place in if place != nil { tab = 1 } }
         .tint(player.chosenAccent)
         .background {
             if player.tintBackground, player.customAccent != nil {
@@ -4820,7 +4906,7 @@ struct MusicHistoryView: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text(player.history.count == 1 ? "1 play, newest first" : "\(player.history.count) plays, newest first")
+                    Text(player.history.count == 1 ? "1 play, newest first" : "\(player.history.count.formatted()) plays, newest first")
                         .font(.footnote).foregroundStyle(.secondary)
                     Spacer()
                     if let note { Text(note).font(.footnote).foregroundStyle(.red) }
@@ -5999,8 +6085,14 @@ struct MusicNowPlayingView: View {
                             Text(player.currentName).font(.system(size: 25, weight: .bold, design: .rounded))
                                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                             if let t = player.nowPlaying, !player.privacyMasked {
-                                Text(t.artist.isEmpty ? "Unknown artist" : t.artist).font(.title3).foregroundStyle(.secondary).lineLimit(1)
-                                if !t.album.isEmpty { Text(t.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                                if t.artist.isEmpty {
+                                    Text("Unknown artist").font(.title3).foregroundStyle(.secondary).lineLimit(1)
+                                } else {
+                                    PlayerLink(t.artist, font: .title3, what: "Show everything by this artist") { player.showInLibrary(.artist(t.artist)) }
+                                }
+                                if !t.album.isEmpty {
+                                    PlayerLink(t.album, font: .subheadline, what: "Show this album") { player.showInLibrary(.album(t.album)) }
+                                }
                             }
                         }
                         if let t = player.nowPlaying, !player.privacyMasked {
@@ -6136,6 +6228,7 @@ struct MusicNowPlayingView: View {
     private func transportButtons(_ scale: Double) -> some View {
         let small = Font.system(size: 13 * scale), medium = Font.system(size: 17 * scale)
         return HStack(spacing: 18 * scale) {
+            PickButtons(player: player, font: small)
             Button { player.shuffle.toggle() } label: { Image(systemName: "shuffle").font(small).foregroundStyle(player.shuffle ? accent : Color.secondary) }.help("Shuffle")
             Button { player.previous() } label: { Image(systemName: "backward.fill").font(medium) }
             Button { player.togglePlay() } label: {
@@ -6331,11 +6424,12 @@ enum MusicBrowse: Equatable {
     case album(String)
     case genre(String)           // "" for songs with no genre
     case mostPlayed, neverPlayed, recentlyAdded, recentlyPlayed, topRated
+    case unfinished
 
     var title: String {
         switch self {
         case .all: return "All songs"
-        case .artist(let n): return "Artist \u{201C}\(n)\u{201D}"
+        case .artist(let n): return n.isEmpty ? "Unknown artist" : "Artist \u{201C}\(n)\u{201D}"
         case .album(let n): return "Album \u{201C}\(n)\u{201D}"
         case .genre(let n): return n.isEmpty ? "No genre" : "Genre \u{201C}\(n)\u{201D}"
         case .mostPlayed: return "Most played"
@@ -6343,6 +6437,7 @@ enum MusicBrowse: Equatable {
         case .recentlyAdded: return "Recently added"
         case .recentlyPlayed: return "Recently played"
         case .topRated: return "Top rated"
+        case .unfinished: return "Continue listening"
         }
     }
 }
@@ -7703,15 +7798,17 @@ struct MusicLibraryTransport: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
+            controls(everything: true, picks: true)
             controls(everything: true)
             controls(everything: false)
             Color.clear.frame(width: 0, height: 1)
         }
     }
 
-    private func controls(everything: Bool) -> some View {
+    private func controls(everything: Bool, picks: Bool = false) -> some View {
         HStack(spacing: 14) {
             Group {
+                if picks { PickButtons(player: player) }
                 if everything {
                     Button { player.shuffle.toggle() } label: {
                         Image(systemName: "shuffle").foregroundStyle(player.shuffle ? accent : Color.secondary)
@@ -7764,8 +7861,13 @@ struct MusicPlaylistView: View {
     @ViewState private var editing: TagEditRequest?
     @ViewState private var showInlineEditor = false
     @ViewState private var tidySheet: TidySheet?
-    @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums
-    @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist
+    @AppStorage("musicLibraryView") private var viewMode = 0          // 0 = list, 1 = albums, 2 = artists
+    @AppStorage("musicAlbumSort") private var albumSort = 0           // 0 = by album, 1 = by artist, 2 = newest first
+    @ObservedObject private var fileDates = FileDates.shared
+    @ViewState private var fromArtists = false                        // the artist showing was opened from the artists page
+    @ViewState private var picking = false
+    @ViewState private var picks = AlbumPicks()
+    @ViewState private var pickNote: String?
     @ViewState private var openAlbum: String?
     @AppStorage("musicCoverSize") private var coverSize = 150.0       // how big the covers are in the album wall
 
@@ -7774,7 +7876,10 @@ struct MusicPlaylistView: View {
         let all = player.tracks
         switch browse {
         case .all: return all
-        case .artist(let name): return all.filter { $0.artist == name }
+        case .artist(let name):
+            let key = ArtistName.key(name)
+            return all.filter { ArtistName.key($0.artist) == key }
+        case .unfinished: return player.unfinished().map(\.track)
         case .album(let name): return all.filter { $0.album == name }
         case .genre(let name): return all.filter { $0.genre.caseInsensitiveCompare(name) == .orderedSame }
         case .mostPlayed:
@@ -7854,8 +7959,7 @@ struct MusicPlaylistView: View {
     }
 
     private var computeArtistNames: [String] {
-        Array(Set(player.tracks.map { $0.artist }.filter { !$0.isEmpty }))
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        ArtistGroup.all(in: player.tracks).filter { !$0.id.isEmpty }.map(\.name)
     }
 
     private var albumNames: [String] {
@@ -7868,7 +7972,50 @@ struct MusicPlaylistView: View {
     }
 
     private var shown: [MusicTrack] {
-        memo.get("shown", key: "\(player.tracksRevision)|\(filter)|\(browse)") { computeShown }
+        memo.get("shown", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(browse == .unfinished ? player.placesRevision : 0)") { computeShown }
+    }
+
+    private var artists: [ArtistGroup] {
+        memo.get("artistWall", key: "\(player.tracksRevision)|\(filter)|\(browse)") { ArtistGroup.all(in: shown) }
+    }
+
+    private func showArtist(_ name: String, fromPage: Bool) {
+        browse = .artist(name)
+        fromArtists = fromPage
+        openAlbum = nil
+        selection = []
+        viewMode = 1
+    }
+
+    /// Goes where the Player asked for.
+    private func openFromPlayer() {
+        guard let place = player.openInLibrary else { return }
+        player.openInLibrary = nil
+        filter = ""
+        switch place {
+        case .artist(let name): showArtist(ArtistName.main(name), fromPage: false)
+        case .album(let name):
+            browse = .all
+            selection = []
+            viewMode = 1
+            openAlbum = name
+        }
+    }
+
+    private func viewChanged(_ mode: Int) {
+        if browse == .unfinished { browse = .all }
+        guard mode == 2 else { return }
+        // The artists page shows them all, not only the one that was open.
+        if case .artist = browse { browse = .all }
+        openAlbum = nil
+    }
+
+    private func stopPicking(_ note: String?) {
+        picking = false
+        picks = AlbumPicks()
+        pickNote = note
+        guard note != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if pickNote == note { pickNote = nil } }
     }
 
     private var computeShown: [MusicTrack] {
@@ -7929,8 +8076,12 @@ struct MusicPlaylistView: View {
                 GeometryReader { area in
                     let editing = showInlineEditor && !player.libraryLocked
                     VStack(spacing: 0) {
-                        if viewMode == 1 {
+                        if browse == .unfinished {
+                            UnfinishedList(player: player)
+                        } else if viewMode == 1 {
                             albumArea
+                        } else if viewMode == 2 {
+                            ArtistWall(artists: artists, coverSize: $coverSize) { showArtist($0.name, fromPage: true) }
                         } else {
                             header
                             Divider()
@@ -7956,6 +8107,8 @@ struct MusicPlaylistView: View {
                 }
                 // Songs chosen in one album don't stay chosen, out of sight, in the next.
                 .onChange(of: openAlbum) { _ in selection = [] }
+                .modifier(LibraryFollows(view: viewMode, playlist: player.activePlaylistID, place: player.openInLibrary,
+                                         viewChanged: viewChanged, playlistChanged: { stopPicking(nil) }, open: openFromPlayer))
                 Divider()
                 queueSection
                 Divider()
@@ -8024,6 +8177,7 @@ struct MusicPlaylistView: View {
             .fixedSize()
             Menu {
                 Button("All songs") { browse = .all }
+                Button("Continue listening") { browse = .unfinished; openAlbum = nil; selection = [] }
                 Menu("Smart lists") {
                     Button("Most played") { browse = .mostPlayed }
                     Button("Never played") { browse = .neverPlayed }
@@ -8032,7 +8186,7 @@ struct MusicPlaylistView: View {
                     Button("Top rated (4\u{2605} and up)") { browse = .topRated }
                 }
                 Menu("Artists") {
-                    ForEach(artistNames, id: \.self) { name in Button(name) { browse = .artist(name) } }
+                    ForEach(artistNames, id: \.self) { name in Button(name) { browse = .artist(name); fromArtists = false } }
                 }
                 .disabled(artistNames.isEmpty)
                 Menu("Albums") {
@@ -8047,11 +8201,12 @@ struct MusicPlaylistView: View {
             Picker("View", selection: $viewMode) {
                 Image(systemName: "list.bullet").tag(0)
                 Image(systemName: "square.grid.2x2.fill").tag(1)
+                Image(systemName: "person.2.fill").tag(2)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 80)
-            .help("List or album covers")
+            .frame(width: 114)
+            .help("List, album covers or artists")
             MusicLibraryTransport(player: player)
                 .frame(maxWidth: .infinity)
             lockButton
@@ -8059,10 +8214,12 @@ struct MusicPlaylistView: View {
                 Picker("Sort albums", selection: $albumSort) {
                     Text("Albums A\u{2013}Z").tag(0)
                     Text("By artist").tag(1)
+                    Text("Newest first").tag(2)
                 }
                 .labelsHidden()
                 .frame(width: 130)
-            } else {
+                .help("Newest first goes by the date of each album's files")
+            } else if viewMode == 0 {
                 Picker("Group", selection: $groupBy) {
                     Text("No grouping").tag(0)
                     Text("By album").tag(1)
@@ -8131,6 +8288,11 @@ struct MusicPlaylistView: View {
 
     private var browseBanner: some View {
         HStack(spacing: 8) {
+            if case .artist = browse, fromArtists, viewMode == 1 {
+                Button { viewMode = 2 } label: { Label("Artists", systemImage: "chevron.left") }
+                    .controlSize(.small)
+                    .help("Back to all the artists")
+            }
             Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
             Text("Showing: \(browse.title) \u{00B7} \(shown.count) song\(shown.count == 1 ? "" : "s")")
                 .font(.footnote)
@@ -8309,7 +8471,7 @@ struct MusicPlaylistView: View {
     }
 
     private var albums: [AlbumGroup] {
-        memo.get("albums", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(albumSort)|\(player.lazyMode)") { computeAlbums }
+        memo.get("albums", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(albumSort)|\(player.lazyMode)|\(albumSort == 2 ? fileDates.version : 0)") { computeAlbums }
     }
 
     private var computeAlbums: [AlbumGroup] {
@@ -8323,6 +8485,12 @@ struct MusicPlaylistView: View {
             let artists = Set(tracks.map { $0.artist }.filter { !$0.isEmpty })
             let artist = artists.count == 1 ? (artists.first ?? "") : (artists.isEmpty ? "" : "Various artists")
             return AlbumGroup(id: key, artist: artist, tracks: tracks)
+        }
+        if albumSort == 2 {
+            let dated = list.map { album in (album: album, date: album.tracks.map { fileDates.date($0.url.path) }.max() ?? .distantPast) }
+            return dated.sorted { a, b in
+                a.date == b.date ? a.album.title.localizedStandardCompare(b.album.title) == .orderedAscending : a.date > b.date
+            }.map(\.album)
         }
         list.sort { a, b in
             if albumSort == 1, a.artist != b.artist {
@@ -8344,8 +8512,14 @@ struct MusicPlaylistView: View {
 
     private var albumGrid: some View {
         VStack(spacing: 0) {
+            if picking {
+                PickBar(player: player, picks: picks,
+                        everyShownIsTicked: !albums.isEmpty && albums.allSatisfy { picks.has($0.id) }, tickAll: tickAll, done: stopPicking)
+                Divider()
+            }
             HStack(spacing: 8) {
                 Text("\(albums.count) album\(albums.count == 1 ? "" : "s")").font(.footnote).foregroundStyle(.secondary)
+                selectButton
                 Spacer()
                 Image(systemName: "square.grid.3x3").foregroundStyle(.secondary)
                 Slider(value: $coverSize, in: 80...280)
@@ -8369,6 +8543,35 @@ struct MusicPlaylistView: View {
                     .padding(16)
                 }
             }
+        }
+        .onAppear { lookAtDates() }
+        .onChange(of: albumSort) { _ in lookAtDates() }
+        .onChange(of: player.tracks.count) { _ in lookAtDates() }
+    }
+
+    @ViewBuilder
+    private var selectButton: some View {
+        if !picking {
+            Button { startPicking(with: nil) } label: { Label("Select", systemImage: "checkmark.circle") }
+                .controlSize(.small)
+                .disabled(albums.isEmpty)
+                .help("Tick several albums, to play them or add them to a playlist. Command-clicking an album does the same.")
+        }
+        if let pickNote { Text(pickNote).font(.footnote).foregroundStyle(Color.accentColor).lineLimit(1) }
+        if albumSort == 2 && fileDates.working { Text("Looking at the dates\u{2026}").font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    private func lookAtDates() {
+        if albumSort == 2 { fileDates.look(at: player.tracks.map(\.url.path)) }
+    }
+
+    /// Ticks every album showing, or takes the ticks off when they all have one.
+    private func tickAll() {
+        let shown = albums
+        if shown.allSatisfy({ picks.has($0.id) }) {
+            for album in shown { picks.drop(album.id) }
+        } else {
+            for album in shown where !picks.has(album.id) { picks.add(album.id, album.inOrder) }
         }
     }
 
@@ -8438,6 +8641,7 @@ extension MusicPlaylistView {
         return VStack(alignment: .leading, spacing: 4) {
             albumCover(album)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: playing ? 3 : 0))
+                .overlay(alignment: .topTrailing) { if picking { AlbumTick(on: picks.has(album.id)) } }
             Text(album.title).font(.callout.weight(.medium)).lineLimit(1)
             Text(album.artist.isEmpty ? " " : album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
@@ -8448,19 +8652,38 @@ extension MusicPlaylistView {
             let near = all[max(0, i - 20)..<min(all.count, i + 21)]
             player.prefetchTracks(Array(near.flatMap(\.tracks).prefix(800)))
         }
-        .onTapGesture(count: 2) { player.playList(album.inOrder) }
-        .onTapGesture { openAlbum = album.id }
+        .onTapGesture(count: 2) { clicked(album, twice: true) }
+        .onTapGesture { clicked(album, twice: false) }
         .help("\(album.title) \u{00B7} \(album.tracks.count) song\(album.tracks.count == 1 ? "" : "s"). Click to open, double-click to play.")
         .contextMenu {
             Button("Play album") { player.playList(album.inOrder) }
             Button("Play next") { player.playNext(inOrder: album.inOrder) }
             Button("Add to queue") { player.enqueue(inOrder: album.inOrder) }
             Button("Show songs") { openAlbum = album.id }
+            Button("Select albums") { startPicking(with: album) }
             Button("Edit the album's tags\u{2026}") { editTags(ids, wholeAlbum: true) }
                 .disabled(player.libraryLocked)
             Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(album.tracks.map(\.url)) }
         }
+    }
+
+    private func clicked(_ album: AlbumGroup, twice: Bool) {
+        if picking {
+            picks.toggle(album.id, album.inOrder)
+        } else if NSEvent.modifierFlags.contains(.command) {
+            startPicking(with: album)
+        } else if twice {
+            player.playList(album.inOrder)
+        } else {
+            openAlbum = album.id
+        }
+    }
+
+    private func startPicking(with album: AlbumGroup?) {
+        pickNote = nil
+        picking = true
+        if let album { picks.add(album.id, album.inOrder) }
     }
 
     private func albumDetail(_ album: AlbumGroup) -> some View {
@@ -9256,7 +9479,7 @@ struct MusicOptionsView: View {
                 Toggle("Keep a listening history", isOn: $historyOn)
                     .help("Off by default. Records each song you play (the newest 1,000) and adds a History tab.")
                 if !player.history.isEmpty {
-                    Button("Clear listening history (\(player.history.count))\u{2026}") { confirmClearHistory = true }
+                    Button("Clear listening history (\(player.history.count.formatted()))\u{2026}") { confirmClearHistory = true }
                         .confirmationDialog("Clear the listening history?", isPresented: $confirmClearHistory) {
                             Button("Clear history", role: .destructive) { player.clearHistory() }
                         } message: {
