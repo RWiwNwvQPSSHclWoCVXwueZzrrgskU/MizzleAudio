@@ -299,6 +299,7 @@ struct RemoteChoice: Codable, Equatable {
     var songs: [RemoteSong]
     /// Where to start in the first one, for a long recording that was left partway.
     var at: Double?
+    var timed: Bool?
 
     init(_ n: Int, _ how: How, _ songs: [RemoteSong], at: Double? = nil) { self.n = n; self.how = how.rawValue; self.songs = songs; self.at = at }
     var kind: How? { How(rawValue: how) }
@@ -315,7 +316,7 @@ struct RemoteSong: Codable, Equatable {
 
 /// Something the iPhone would like to have. Answered in pieces, or with a sentence about why not.
 struct RemoteAsk: Codable, Equatable {
-    enum What: String { case list, cover, song }
+    enum What: String { case list, cover, song, currentPoint, claimPoint, continueHere }
     var n: Int
     var what: String
     /// For the list: the stamp of the one the iPhone already has. For a cover: the song's place on the Mac.
@@ -326,6 +327,10 @@ struct RemoteAsk: Codable, Equatable {
     var from: Int64?
     var count: Int?
     var bytes: Int64?
+    // Optional so earlier versions still understand normal remote requests.
+    var recording: RemoteSong?
+    var seconds: Double?
+    var duration: Double?
 
     init(_ n: Int, _ what: What, _ detail: String? = nil) { self.n = n; self.what = what.rawValue; self.detail = detail }
     var kind: What? { What(rawValue: what) }

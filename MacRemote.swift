@@ -3,6 +3,7 @@
 // in the library here, but it can't open other files or change the library.
 
 import Cocoa
+import AVFoundation
 import Combine
 import Network
 
@@ -391,7 +392,7 @@ final class MacRemote: ObservableObject {
         guard !music.libraryHidden, !music.privacyMasked else { then("The music on the Mac is locked. Unlock it there first."); return }
         find(songs) { [weak self] here in
             guard let self else { return }
-            guard here.count < songs.count else { self.play(here, of: songs.count, how, choice.at, then); return }
+            guard here.count < songs.count else { self.play(here, of: songs.count, how, choice.at, choice.timed == true, then); return }
             let lists = music.playlists.filter { $0.id != music.activePlaylistID }.map { ($0.id, $0.paths) }
             self.search.async { [weak self] in
                 var best: (id: UUID, count: Int)?
@@ -403,11 +404,11 @@ final class MacRemote: ObservableObject {
                     guard let self else { return }
                     // Playing now can open another playlist, as the history does. Adding to what is on doesn't.
                     guard how == .now, let best, music.playlists.contains(where: { $0.id == best.id }) else {
-                        self.play(here, of: songs.count, how, choice.at, then)
+                        self.play(here, of: songs.count, how, choice.at, choice.timed == true, then)
                         return
                     }
                     music.selectPlaylist(best.id)
-                    self.find(songs) { [weak self] found in self?.play(found, of: songs.count, how, choice.at, then) }
+                    self.find(songs) { [weak self] found in self?.play(found, of: songs.count, how, choice.at, choice.timed == true, then) }
                 }
             }
         }
@@ -434,7 +435,7 @@ final class MacRemote: ObservableObject {
             finder.find(song) { i in (try? FileManager.default.attributesOfItem(atPath: paths[i])[.size] as? NSNumber)?.int64Value }
         }
     }
-    private func play(_ ids: [UUID], of wanted: Int, _ how: RemoteChoice.How, _ place: Double?, _ then: (String?) -> Void) {
+    private func play(_ ids: [UUID], of wanted: Int, _ how: RemoteChoice.How, _ place: Double?, _ timed: Bool, _ then: (String?) -> Void) {
         let music = MusicPlayer.shared
         guard !ids.isEmpty else {
             then(wanted == 1 ? "That song isn\u{2019}t in the library on the Mac." : "None of those songs are in the library on the Mac.")
@@ -443,8 +444,8 @@ final class MacRemote: ObservableObject {
         switch how {
         case .now:
             music.errorText = nil
-            music.playList(ids)
-            if let place, place > 0, place < music.duration - 1 { music.seek(to: place) }
+            if timed { music.playTimed(ids) } else { music.playList(ids) }
+            if !timed, let place, place > 0, place < music.duration - 1 { music.seek(to: place) }
             if !music.isPlaying { then(music.errorText ?? "The Mac couldn\u{2019}t play that."); return }
         case .next: music.nowPlaying == nil ? music.playList(ids) : music.playNext(inOrder: ids)
         case .end: music.nowPlaying == nil ? music.playList(ids) : music.enqueue(inOrder: ids)
@@ -466,12 +467,79 @@ final class MacRemote: ObservableObject {
             return
         }
         switch ask.kind {
+        case .currentPoint, .claimPoint: givePoint(ask, caller)
+        case .continueHere: receivePoint(ask, caller)
         case .list: sendList(ask, to: caller)
         case .cover: sendCover(ask, to: caller)
         case .song: sendSong(ask, to: caller)
         case nil: caller.line.tell(.sorry(ask.n, "The Mac doesn\u{2019}t know how to do that. Update Mizzle Audio on the Mac."))
         }
     }
+    // The phone opens its copy before claiming a position. Refuse a stale claim if
+    // the Mac has moved on to another song while that copy was being prepared.
+    private func givePoint(_ ask: RemoteAsk, _ caller: Caller) {
+        let music = MusicPlayer.shared
+        guard let track = music.nowPlaying, !track.temporary, !track.missing,
+              isListed(track.url.path), let info = Self.about(track.url.path),
+              music.duration.isFinite, music.clock.position.isFinite,
+              music.clock.position >= 0, music.clock.position < music.duration - 1 else {
+            caller.line.tell(.sorry(ask.n, "Start a library track on the Mac first.")); return
+        }
+        if ask.kind == .claimPoint {
+            guard ask.detail == track.id.uuidString, ask.bytes == info.bytes else {
+                caller.line.tell(.sorry(ask.n, "The track on the Mac changed. Try again.")); return
+            }
+            music.pause()
+        }
+        let point = TransferPoint(token: track.id, path: track.url.path, bytes: info.bytes,
+                                  seconds: music.clock.position, duration: music.duration)
+        guard let data = try? JSONEncoder().encode(point) else {
+            caller.line.tell(.sorry(ask.n, "Couldn’t read the play position.")); return
+        }
+        for part in RemotePiece.cut(data, for: ask.n) { caller.line.tell(.piece(part)) }
+    }
+
+    private func receivePoint(_ ask: RemoteAsk, _ caller: Caller) {
+        guard let wanted = ask.recording, wanted.bytes > 0, let seconds = ask.seconds, let duration = ask.duration else {
+            caller.line.tell(.sorry(ask.n, "Missing recording details.")); return
+        }
+        let music = MusicPlayer.shared
+        let point = TransferPoint(token: UUID(), path: wanted.folder == RemoteSong.onMac ? wanted.path : wanted.folder + "/" + wanted.path,
+                                  bytes: wanted.bytes, seconds: seconds, duration: duration)
+        guard point.fits(duration) else { caller.line.tell(.sorry(ask.n, "Choose a position before the end of the track.")); return }
+        let tracks = music.everySong()
+        caller.fetching += 1
+        search.async { [weak self] in
+            let leaf = (wanted.path as NSString).lastPathComponent
+            // Read only URLs from the Mac's library, never a path supplied by the phone.
+            let possible = tracks.filter { $0.url.lastPathComponent == leaf }
+            let paths = possible.map { (path: $0.url.path, bytes: Self.about($0.url.path)?.bytes ?? -1) }
+            let fileURL: URL? = {
+                guard let i = point.match(paths) else { return nil }
+                let url = possible[i].url
+                guard let audio = try? AVAudioFile(forReading: url),
+                      point.fits(Double(audio.length) / audio.processingFormat.sampleRate) else { return nil }
+                return url
+            }()
+            DispatchQueue.main.async {
+                guard let self, caller.isOpen else { return }
+                caller.fetching -= 1
+                guard let url = fileURL, !music.libraryHidden, !music.privacyMasked, self.isListed(url.path),
+                      Self.about(url.path)?.bytes == point.bytes else {
+                    caller.line.tell(.sorry(ask.n, "Unlock the Mac and check it has one matching copy of this recording.")); return
+                }
+                if !music.tracks.contains(where: { $0.url == url }),
+                   let list = music.playlists.first(where: { $0.paths.contains(url.path) }) { music.selectPlaylist(list.id) }
+                guard let song = music.tracks.first(where: { !$0.temporary && $0.url == url }),
+                      music.play(song.id, startAt: point.seconds, finite: true), music.isPlaying else {
+                    caller.line.tell(.sorry(ask.n, "The Mac couldn’t play this recording.")); return
+                }
+                music.clearQueue()
+                caller.line.tell(.piece(RemotePiece(n: ask.n, index: 0, count: 1, data: Data([1]))))
+            }
+        }
+    }
+
     private func finish(_ caller: Caller, _ notes: [RemoteNote]) {
         caller.fetching -= 1
         guard caller.isOpen else { return }

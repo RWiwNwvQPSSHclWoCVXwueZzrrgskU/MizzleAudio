@@ -1,4 +1,4 @@
-## Mizzle Audio 1.12.6
+## Mizzle Audio 1.12.7
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -150,6 +150,17 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.12.7
+
+More about each of these is in [NEW-FEATURES.md](NEW-FEATURES.md).
+
+- **Music Library Statistics**, in Library → Browse: albums, artists, playing time, lossless and lossy, space by format, your most
+  played, and albums by file year.
+- **Rewind**, on the same page: your listening year, with time, top artists, albums and tracks, and the longest session. It's off until
+  you turn it on, and stays on this Mac.
+- **Time-based playback**: choose how long, and it makes a mix of whole songs that stops after the last one. You can save it as a playlist.
+- **Carry on with the same song on your iPhone**, or send it back here, from the same spot. That needs Mizzle Audio for iPhone 1.12.7.
 
 ### What's new in 1.12.6
 

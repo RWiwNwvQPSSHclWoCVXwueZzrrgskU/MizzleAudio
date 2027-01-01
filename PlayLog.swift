@@ -3,6 +3,7 @@ import Foundation
 /// The listening history, in a file of its own: one play to a line, oldest first. A new play is added to the end,
 /// so however long the history gets, keeping it costs next to nothing. Used on MusicLibraryFile.queue.
 enum PlayLog {
+    static let rewindLog = RewindRecorder(folder: MusicLibraryFile.folder, queue: MusicLibraryFile.queue)
     static var url: URL { MusicLibraryFile.folder.appendingPathComponent("Play History.jsonl") }
 
     /// Newest first. nil when the file is there but can't be opened, so nothing should be written over it.

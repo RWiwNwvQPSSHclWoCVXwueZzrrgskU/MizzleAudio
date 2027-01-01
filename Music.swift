@@ -161,6 +161,7 @@ struct PlaylistData: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
     var paths: [String]
+    var timed: Bool? = nil
     var lastUsed: Date?      // when it was last opened, so the ones you go back to come first
 }
 
@@ -203,7 +204,7 @@ enum MusicLibraryFile {
     /// What was read from the song files (title, artist, album, length), so it need not be read again.
     static var tagsPlainURL: URL { folder.appendingPathComponent("Music Tags.json") }
     static var tagsEncryptedURL: URL { folder.appendingPathComponent("Music Tags.enc") }
-    static var allURLs: [URL] { [plainURL, encryptedURL, tagsPlainURL, tagsEncryptedURL, PlayLog.url] }
+    static var allURLs: [URL] { [plainURL, encryptedURL, tagsPlainURL, tagsEncryptedURL, PlayLog.url, PlayLog.rewindLog.url("mac")] }
 
     /// First launch only: brings over the playlists and song details saved by the music player that used to be inside
     /// Mizzle (the plain copies; a library kept encrypted inside a Mizzle vault cannot be read from here).
@@ -982,6 +983,7 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var playlists: [PlaylistData] = []
     @Published private(set) var activePlaylistID: UUID?
     @Published private(set) var queue: [MusicTrack] = []
+    private var finiteQueue = false
     @Published private(set) var libraryHidden = false
     /// While true the library is play only: see "Locking the library".
     @Published private(set) var libraryLocked = UserDefaults.standard.bool(forKey: LibraryLock.key)
@@ -989,7 +991,17 @@ final class MusicPlayer: ObservableObject {
 
     @Published private(set) var nowPlaying: MusicTrack? { didSet { noteShuffleHistory() } }
     @Published private(set) var nowTint: NSColor?
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlaying = false {
+        didSet { if oldValue && !isPlaying { finishRewindInterval() } }
+    }
+    private var recordsRewind: Bool {
+        UserDefaults.standard.bool(forKey: RewindRecorder.enabledKey) && MusicHistory.isOn &&
+        !libraryHidden && !privacyMasked && !MusicLibraryFile.writesPaused && !MusicLibraryFile.unreadable
+    }
+    private func finishRewindInterval() {
+        if MusicLibraryFile.writesPaused || MusicLibraryFile.unreadable { PlayLog.rewindLog.discard() }
+        else { PlayLog.rewindLog.flush() }
+    }
     @Published private(set) var duration: Double = 0
     @Published private(set) var nowArtwork: NSImage?
     @Published private(set) var lyrics: [LyricLine] = []
@@ -2251,7 +2263,8 @@ extension MusicPlayer {
 
     /// Returns false when the song's file can't be opened.
     @discardableResult
-    func play(_ id: UUID, startAt: Double? = nil, autostart: Bool = true) -> Bool {
+    func play(_ id: UUID, startAt: Double? = nil, autostart: Bool = true, finite: Bool = false) -> Bool {
+        finiteQueue = finite
         guard let track = lookup(id) else { return false }
         do {
             let f = try AVAudioFile(forReading: track.url)
@@ -2283,6 +2296,7 @@ extension MusicPlayer {
     }
 
     fileprivate func beginTrack(_ track: MusicTrack, file f: AVAudioFile, deck: MusicDeck, startAt: Double?, autostart: Bool) {
+        finishRewindInterval()
         let sr = f.processingFormat.sampleRate
         duration = Double(f.length) / sr
         var start = startAt ?? savedResume(for: track)
@@ -2456,7 +2470,7 @@ extension MusicPlayer {
         guard !tracks.isEmpty || nowPlaying != nil else { return }
         if clock.position > 3 { seek(to: 0); return }
         let index = tracks.firstIndex(where: { $0.id == nowPlaying?.id }) ?? 0
-        if let t = tracks[safe: max(0, index - 1)] { play(t.id) }
+        if let t = tracks[safe: max(0, index - 1)] { play(t.id, finite: finiteQueue) }
     }
 
     /// Stops the sound and goes back to the start of the song, keeping the playlist. Fades out briefly first
@@ -2509,6 +2523,7 @@ extension MusicPlayer {
 
     fileprivate func chooseNext() -> MusicTrack? {
         if let q = queue.first { return q }
+        guard !finiteQueue else { return nil }
         guard !tracks.isEmpty else { return nil }
         let index = tracks.firstIndex(where: { $0.id == nowPlaying?.id })
         if shuffle {
@@ -2545,7 +2560,7 @@ extension MusicPlayer {
         plannedNext = nil
         var skipped = 0
         while let t = target {
-            let opened = play(t.id, startAt: 0)
+            let opened = play(t.id, startAt: 0, finite: finiteQueue)
             consume(t)
             if opened {
                 if skipped > 0 { errorText = "Skipped \(skipped) song\(skipped == 1 ? "" : "s") that couldn't be played." }
@@ -2560,7 +2575,7 @@ extension MusicPlayer {
 
     /// Plays a song from the queue now, and takes it out of the queue so it isn't played a second time.
     func playQueued(_ id: UUID) {
-        play(id)
+        play(id, finite: finiteQueue)
         if let i = queue.firstIndex(where: { $0.id == id }) { queue.remove(at: i) }
     }
 
@@ -2577,6 +2592,9 @@ extension MusicPlayer {
         let d = decks[active]
         let pos = Double(frameOf(d)) / d.sampleRate
         clock.position = pos
+        if recordsRewind, let track = nowPlaying, !track.temporary {
+            PlayLog.rewindLog.sample(track.url.path, position: pos, key: "mac")
+        } else { finishRewindInterval() }
         if let a = loopA, let b = loopB, pos >= b { seek(to: a); return }
         if !playCounted, let t = nowPlaying, pos >= min(30, duration / 2) {
             playCounted = true
@@ -3409,6 +3427,31 @@ extension MusicPlayer {
         if nowPlaying?.id == id { togglePlay() } else { play(id) }
     }
 
+    /// Group as on the album wall, counting each file once.
+    func listeningSnapshot(_ selected: Set<UUID>, all: Bool) -> [SongProbe] {
+        var seen = Set<String>()
+        let input = all ? everySong() : tracks
+        return input.compactMap { t in
+            guard !t.temporary, !t.missing, selected.isEmpty || selected.contains(t.id),
+                  seen.insert(t.url.path).inserted else { return nil }
+            let album = lazyMode && t.album.isEmpty && !hasTags(t) ? t.url.deletingLastPathComponent().lastPathComponent : t.album
+            let row = ListeningItem(id: t.id.uuidString, title: t.title, artist: t.artist,
+                albumID: album, album: album.isEmpty ? "Unknown album" : album,
+                plays: t.plays, date: nil,
+                seconds: t.duration, bytes: 0, format: t.format)
+            return SongProbe(row: row, url: t.url, revision: nil)
+        }
+    }
+
+    /// Plays these songs now, in this order, and stops after the last one.
+    func playTimed(_ ids: [UUID]) {
+        let chosen = Self.pick(ids, from: tracks) { $0.id }
+        guard let first = chosen.first else { return }
+        queue = Array(chosen.dropFirst())
+        invalidatePreload()
+        play(first.id, startAt: 0, finite: true)
+    }
+
     /// Plays these songs now, in this order: the first starts, the rest go into the queue.
     func playList(_ ids: [UUID]) {
         let chosen = Self.pick(ids, from: tracks) { $0.id }
@@ -3948,6 +3991,7 @@ extension MusicPlayer {
         if nowPlaying?.id == t.id { nowPlaying?.plays = s.plays }
         if MusicHistory.isOn {
             let event = PlayEvent(path: t.url.path, title: t.title, artist: t.artist, date: Date())
+            if recordsRewind { PlayLog.rewindLog.count(event.path, key: "mac", id: event.id, date: event.date) }
             history.insert(event, at: 0)
             if history.count > MusicHistory.limit { history.removeLast(history.count - MusicHistory.limit) }
             if !MusicLibraryFile.writesPaused && !MusicLibraryFile.unreadable {
@@ -3965,7 +4009,12 @@ extension MusicPlayer {
         history = []
         historyTicket += 1
         historyMoved = true
-        MusicLibraryFile.queue.async { PlayLog.clear() }
+        PlayLog.rewindLog.discard()
+        MusicLibraryFile.queue.async {
+            PlayLog.clear()
+            do { try PlayLog.rewindLog.clearOnQueue("mac") }
+            catch { DispatchQueue.main.async { MusicPlayer.shared.errorText = "Couldn’t clear Rewind. Please try again." } }
+        }
         scheduleSave()
     }
 
@@ -4048,12 +4097,12 @@ extension MusicPlayer {
     }
 
     /// Makes a playlist of these songs without opening it. Returns its name.
-    func newPlaylist(named name: String, songs ids: [UUID]) -> String? {
+    func newPlaylist(named name: String, songs ids: [UUID], timed: Bool = false) -> String? {
         guard !stopped(libraryLocked), !libraryHidden else { return nil }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var seen = Set<String>()
         let paths = Self.pick(ids, from: tracks) { $0.id }.filter { !$0.temporary }.map(\.url.path).filter { seen.insert($0).inserted }
-        let list = PlaylistData(name: clean.isEmpty ? "Playlist \(playlists.count + 1)" : clean, paths: paths)
+        let list = PlaylistData(name: clean.isEmpty ? "Playlist \(playlists.count + 1)" : clean, paths: paths, timed: timed ? true : nil)
         playlists.append(list)
         scheduleSave()
         return list.name
@@ -4141,7 +4190,9 @@ extension MusicPlayer {
     func openAndPlay(_ id: UUID) {
         selectPlaylist(id)
         guard activePlaylistID == id else { return }
-        if let first = tracks.first(where: { !$0.missing }) {
+        if playlists.first(where: { $0.id == id })?.timed == true, tracks.contains(where: { !$0.missing }) {
+            playTimed(tracks.filter { !$0.missing }.map(\.id))
+        } else if let first = tracks.first(where: { !$0.missing }) {
             play(first.id)
         } else {
             errorText = "None of the songs in this playlist can be found. Is the music folder available?"
@@ -4379,6 +4430,7 @@ extension MusicPlayer {
 
     /// Called when Mizzle quits.
     func shutdown() {
+        finishRewindInterval()
         if reservedOutput != nil {
             stopForExclusiveChange()
             releaseExclusive("Exclusive access off.")
@@ -4964,7 +5016,7 @@ struct MusicHistoryView: View {
             .confirmationDialog("Clear the listening history?", isPresented: $confirmClear) {
                 Button("Clear history", role: .destructive) { player.clearHistory(); note = nil }
             } message: {
-                Text("Removes every song from the history. Play counts and ratings are kept.")
+                Text("Removes listening history and all Rewind years. Play counts and ratings are kept.")
             }
         }
     }
@@ -7897,6 +7949,7 @@ struct MusicPlaylistView: View {
     @ViewState private var fromArtists = false                        // the artist showing was opened from the artists page
     @ViewState private var picking = false
     @ViewState private var picks = AlbumPicks()
+    @ViewState private var listeningTool: LibraryTool?
     @ViewState private var pickNote: String?
     @ViewState private var openAlbum: String?
     @AppStorage("musicCoverSize") private var coverSize = 150.0       // how big the covers are in the album wall
@@ -8147,6 +8200,9 @@ struct MusicPlaylistView: View {
             .sheet(item: $editing) { request in
                 MusicTagEditor(player: player, tracks: request.tracks, wholeAlbum: request.wholeAlbum) { editing = nil }
             }
+            .sheet(item: $listeningTool) { tool in
+                ListeningTools(tool: tool, player: player, selected: picking ? Set(picks.all) : (viewMode == 0 ? selection : []))
+            }
             .sheet(item: $tidySheet) { sheet in
                 switch sheet {
                 case .tagFailures:
@@ -8206,6 +8262,9 @@ struct MusicPlaylistView: View {
             }
             .fixedSize()
             Menu {
+                Button("Music Library Statistics…") { listeningTool = .statistics }
+                Button("Time-based playback…") { listeningTool = .timed }
+                Divider()
                 Button("All songs") { browse = .all }
                 Button("Continue listening") { browse = .unfinished; openAlbum = nil; selection = [] }
                 Menu("Smart lists") {
@@ -9418,6 +9477,7 @@ struct MusicOptionsView: View {
     @AppStorage("showMenuBarIcon") private var menuBarIcon = true
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
+    @AppStorage(RewindRecorder.enabledKey) private var rewindOn = false
     @ViewState private var confirmClearHistory = false
 
     var body: some View {
@@ -9508,12 +9568,15 @@ struct MusicOptionsView: View {
             Section("Privacy") {
                 Toggle("Keep a listening history", isOn: $historyOn)
                     .help("Off by default. Records each song you play (the newest 1,000) and adds a History tab.")
-                if !player.history.isEmpty {
+                if historyOn {
+                    Toggle("Keep annual Rewind records on this Mac", isOn: $rewindOn)
+                }
+                if !player.history.isEmpty || rewindOn {
                     Button("Clear listening history (\(player.history.count.formatted()))\u{2026}") { confirmClearHistory = true }
                         .confirmationDialog("Clear the listening history?", isPresented: $confirmClearHistory) {
                             Button("Clear history", role: .destructive) { player.clearHistory() }
                         } message: {
-                            Text("Removes every song from the history. Play counts and ratings are kept.")
+                            Text("Removes listening history and all Rewind years. Play counts and ratings are kept.")
                         }
                 }
             }
