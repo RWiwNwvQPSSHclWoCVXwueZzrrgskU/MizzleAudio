@@ -355,6 +355,7 @@ struct RemoteShelf: Codable, Equatable {
         var album = ""
         var genre = ""
         var number = 0
+        var disc = 0
         var seconds = 0
         var modified = 0
         var bytes: Int64 = 0
@@ -377,11 +378,13 @@ struct RemoteShelf: Codable, Equatable {
     /// Not sent by a Mac before 1.11.
     var genres: [String]?
     var genre: [Int]?
+    /// 0 for a song that doesn't say. Not sent by a Mac before 1.12.6.
+    var disc: [Int]?
 
     /// Changes when a song, its tags or its place does.
     static func stamp(_ songs: [Song]) -> String {
         var all = SHA256()
-        for song in songs { all.update(data: Data("\(song.path)\u{0}\(song.title)\u{0}\(song.artist)\u{0}\(song.album)\u{0}\(song.genre)\u{0}\(song.number)\u{0}\(song.bytes)\u{0}\(song.modified)\n".utf8)) }
+        for song in songs { all.update(data: Data("\(song.path)\u{0}\(song.title)\u{0}\(song.artist)\u{0}\(song.album)\u{0}\(song.genre)\u{0}\(song.number)\(song.disc > 0 ? "/\(song.disc)" : "")\u{0}\(song.bytes)\u{0}\(song.modified)\n".utf8)) }
         return Data(all.finalize()).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
     init(_ songs: [Song], stamp: String) {
@@ -424,11 +427,13 @@ struct RemoteShelf: Codable, Equatable {
         }
         genres = kinds
         genre = kind
+        disc = songs.map(\.disc)
     }
     /// Whether every part of it fits together.
     var isSound: Bool {
         let n = file.count
         if let genre { guard let genres, genre.count == n, genre.allSatisfy(genres.indices.contains) else { return false } }
+        if let disc, disc.count != n { return false }
         return [folder, artist, album, number, seconds, modified].allSatisfy { $0.count == n } && bytes.count == n && title.count == n && base.hasPrefix("/")
             && folder.allSatisfy(folders.indices.contains) && artist.allSatisfy(artists.indices.contains) && album.allSatisfy(albums.indices.contains)
     }

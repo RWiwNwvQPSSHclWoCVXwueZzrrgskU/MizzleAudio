@@ -481,7 +481,7 @@ final class MacRemote: ObservableObject {
         caller.fetching += 1
         let all = MusicPlayer.shared.everySong()
         search.async { [weak self] in
-            var songs = all.map { RemoteShelf.Song(path: $0.url.path, title: $0.title, artist: $0.artist, album: $0.album, genre: $0.genre, number: $0.number,
+            var songs = all.map { RemoteShelf.Song(path: $0.url.path, title: $0.title, artist: $0.artist, album: $0.album, genre: $0.genre, number: $0.number, disc: $0.disc,
                                                    seconds: $0.duration.isFinite ? Int($0.duration.rounded()) : 0) }
             var there: [RemoteShelf.Song] = []
             there.reserveCapacity(songs.count)

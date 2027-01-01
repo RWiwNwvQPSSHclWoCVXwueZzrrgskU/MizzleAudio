@@ -155,6 +155,8 @@ so nothing has to be set up again. Your music files are not moved.
 
 - **Albums with two or more discs play in the right order:** all of disc 1, then all of disc 2. It goes by the disc number in each
   song's tags, or by the folder when each disc has one of its own, such as "CD 2". Sorting by track number does the same.
+- The iPhone gets the disc numbers too, so these albums are in order there when it's showing this Mac's library. That needs Mizzle
+  Audio for iPhone 0.12.6 or later.
 - The first launch after updating reads every song once more, in the background, to pick up the disc numbers.
 
 ### What's new in 1.12.5
