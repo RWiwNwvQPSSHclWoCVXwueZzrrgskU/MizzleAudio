@@ -1,4 +1,4 @@
-## Mizzle Audio 1.12.5
+## Mizzle Audio 1.12.6
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -150,6 +150,12 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.12.6
+
+- **Albums with two or more discs play in the right order:** all of disc 1, then all of disc 2. It goes by the disc number in each
+  song's tags, or by the folder when each disc has one of its own, such as "CD 2". Sorting by track number does the same.
+- The first launch after updating reads every song once more, in the background, to pick up the disc numbers.
 
 ### What's new in 1.12.5
 

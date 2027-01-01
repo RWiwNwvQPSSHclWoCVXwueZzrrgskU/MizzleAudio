@@ -37,6 +37,7 @@ struct MusicTrack: Identifiable, Equatable {
     var album = ""
     var genre = ""
     var number = 0               // the track number from the song's tags; 0 when it has none
+    var disc = 0                 // the disc number from the song's tags; 0 when it has none
     var duration: Double = 0
     var missing = false
     var rating = 0
@@ -51,15 +52,16 @@ struct MusicTrack: Identifiable, Equatable {
 /// Track order for the songs of one album, wherever they sit in the playlist.
 enum AlbumOrder {
     /// By disc, then track number, then file name. Songs with no track number come last in their disc.
-    /// The disc is only known when each one has a folder of its own, such as "CD 2". Other folders make no difference:
-    /// an album gathered from several of them still runs 1, 2, 3.
+    /// The disc comes from the folder when each one has its own, such as "CD 2", and otherwise from the song's tags.
+    /// A song that doesn't say counts as disc 1. Other folders make no difference: an album gathered from several of them
+    /// still runs 1, 2, 3.
     static func sorted(_ tracks: [MusicTrack]) -> [MusicTrack] {
         guard tracks.count > 1 else { return tracks }
         var discs: [String: Int] = [:]
         let keyed = tracks.map { (t: MusicTrack) -> (track: MusicTrack, disc: Int, number: Int, file: String) in
             let folder = t.url.deletingLastPathComponent().lastPathComponent
-            let number = disc(inFolder: folder, known: &discs)
-            return (t, number, t.number > 0 ? t.number : Int.max, t.url.lastPathComponent)
+            let named = disc(inFolder: folder, known: &discs)
+            return (t, named > 0 ? named : max(1, t.disc), t.number > 0 ? t.number : Int.max, t.url.lastPathComponent)
         }
         return keyed.sorted { a, b in
             if a.disc != b.disc { return a.disc < b.disc }
@@ -89,6 +91,7 @@ struct CachedTag: Codable {
     var d: Double = 0
     var g: Double?
     var n: Int?                  // track number
+    var k: Int?                  // disc number
     var e: String?               // genre
     var s: String?               // the file's size and date when it was read, to notice when the file changes
 }
@@ -99,6 +102,7 @@ struct MusicTags {
     var artist: String?
     var album: String?
     var number: Int?
+    var disc: Int?
     var genre: String?
     var duration: Double = 0
     var artwork: Data?
@@ -2762,6 +2766,10 @@ extension MusicPlayer {
                     tags.number = await trackNumber(from: item)
                     continue
                 }
+                if tags.disc == nil && isDiscNumber(rawID) {
+                    tags.disc = await trackNumber(from: item)
+                    continue
+                }
                 if tags.genre == nil && isGenre(rawID) {
                     tags.genre = await genre(from: item)
                     continue
@@ -2829,7 +2837,13 @@ extension MusicPlayer {
         return ["trck", "trk", "trkn", "tracknumber"].contains { name.hasSuffix($0) }
     }
 
-    /// Reads "7", "07" or "7/14" as 7. M4A files keep the number as bytes: two empty, then the number, then the total.
+    /// Whether a tag holds the disc number: TPOS or TPA in MP3, disk in M4A, DISCNUMBER in FLAC.
+    private static func isDiscNumber(_ rawID: String) -> Bool {
+        let name = rawID.replacingOccurrences(of: "%20", with: "").replacingOccurrences(of: " ", with: "")
+        return ["tpos", "tpa", "disk", "discnumber"].contains { name.hasSuffix($0) }
+    }
+
+    /// Reads "7", "07" or "7/14" as 7, for tracks and discs. M4A files keep the number as bytes: two empty, then the number, then the total.
     private static func trackNumber(from item: AVMetadataItem) async -> Int? {
         if let text = (try? await item.load(.stringValue)) ?? nil {
             let digits = text.trimmingCharacters(in: .whitespaces).prefix { "0123456789".contains($0) }
@@ -2844,13 +2858,19 @@ extension MusicPlayer {
     }
 
     /// The file's size and modification date as text. It changes when the file is edited or replaced.
-    /// nil when the file can't be found. The "v3" goes up when Mizzle starts reading more from each song
-    /// (v2: track numbers, v3: genres), so every song is then read again once.
+    /// nil when the file can't be found. The "v4" goes up when Mizzle starts reading more from each song
+    /// (v2: track numbers, v3: genres, v4: disc numbers), so every song is then read again once.
     static func fileStamp(_ path: String) -> String? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let date = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "v3|\(size)|\(date)"
+        return "v4|\(size)|\(date)"
+    }
+
+    /// Whether the file is the same as when it was last read, and only the "v" in front has gone up.
+    static func sameFile(_ now: String, _ then: String?) -> Bool {
+        guard let then, let a = now.firstIndex(of: "|"), let b = then.firstIndex(of: "|") else { return false }
+        return now[a...] == then[b...]
     }
 
     /// Reads a song's tags and notes which version of the file they came from. If the file changed while it was
@@ -2898,16 +2918,21 @@ extension MusicPlayer {
         let songs = known
         DispatchQueue.global(qos: .utility).async {
             var changed: [MusicTrack] = []
+            var same: [MusicTrack] = []
             for song in songs {
                 if force {
                     changed.append(song.track)
                 } else if let now = MusicPlayer.fileStamp(song.track.url.path), now != song.stamp {
-                    changed.append(song.track)
+                    if MusicPlayer.sameFile(now, song.stamp) { same.append(song.track) } else { changed.append(song.track) }
                 }
             }
-            guard !changed.isEmpty else { return }
-            let stale = changed
-            DispatchQueue.main.async { MusicPlayer.shared.readAgain(stale) }
+            let stale = changed, more = same
+            guard !stale.isEmpty || !more.isEmpty else { return }
+            DispatchQueue.main.async {
+                // These files haven't changed. Their covers and details stay as they are while the rest is read.
+                if !more.isEmpty { MusicPlayer.shared.requestTags(more.reversed(), trim: false, known: true) }
+                if !stale.isEmpty { MusicPlayer.shared.readAgain(stale) }
+            }
         }
     }
 
@@ -2986,9 +3011,10 @@ extension MusicPlayer {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.reloadNextChunk() }
     }
 
-    /// Asks for the tags of songs to be read, a few at a time, newest request first.
-    fileprivate func requestTags(_ list: [MusicTrack], trim: Bool = true) {
-        for t in list where !t.missing && !t.temporary && metaCache[t.url.path] == nil && metaPending[t.id] == nil {
+    /// Asks for the tags of songs to be read, a few at a time, newest request first. Songs already read are left out,
+    /// unless `known` is on.
+    fileprivate func requestTags(_ list: [MusicTrack], trim: Bool = true, known: Bool = false) {
+        for t in list where !t.missing && !t.temporary && (known || metaCache[t.url.path] == nil) && metaPending[t.id] == nil {
             metaPending[t.id] = t.url
             metaOrder.append(t.id)
             loadTotal += 1
@@ -3158,7 +3184,7 @@ extension MusicPlayer {
             out.reserveCapacity(snapshot.count)
             for (path, tags) in snapshot {
                 out[path] = CachedTag(t: tags.title, a: tags.artist, b: tags.album, d: tags.duration, g: tags.replayGain,
-                                      n: tags.number, e: tags.genre, s: tags.stamp)
+                                      n: tags.number, k: tags.disc, e: tags.genre, s: tags.stamp)
             }
             guard let json = try? JSONEncoder().encode(out) else { return }
             let fm = FileManager.default
@@ -3186,6 +3212,7 @@ extension MusicPlayer {
             var tags = MusicTags()
             tags.title = c.t; tags.artist = c.a; tags.album = c.b; tags.duration = c.d; tags.replayGain = c.g
             tags.number = c.n
+            tags.disc = c.k
             tags.genre = c.e
             tags.stamp = c.s
             metaCache[path] = tags
@@ -3240,6 +3267,7 @@ extension MusicPlayer {
         track.artist = tags.artist ?? ""
         track.album = tags.album ?? ""
         track.number = tags.number ?? 0
+        track.disc = tags.disc ?? 0
         track.genre = tags.genre ?? ""
         if tags.duration > 0 { track.duration = tags.duration }
         applyEdit(&track)
@@ -3699,7 +3727,7 @@ extension MusicPlayer {
         invalidatePreload()
     }
 
-    /// Keeps each album together, with its songs in track order. `ascending` turns the order of the albums around,
+    /// Keeps each album together, with its songs by disc and then track number. `ascending` turns the order of the albums around,
     /// never the songs inside them. Songs with no track number come last in their album, by file name.
     fileprivate func sortByTrackNumber(ascending: Bool) {
         struct Entry {
@@ -3714,6 +3742,8 @@ extension MusicPlayer {
             var order = a.track.album.localizedStandardCompare(b.track.album)
             if order == .orderedSame { order = a.folder.localizedStandardCompare(b.folder) }
             if order != .orderedSame { return (order == .orderedAscending) == ascending }
+            let p = max(1, a.track.disc), q = max(1, b.track.disc)
+            if p != q { return p < q }
             let x = a.track.number > 0 ? a.track.number : Int.max
             let y = b.track.number > 0 ? b.track.number : Int.max
             if x != y { return x < y }
