@@ -9,7 +9,7 @@ struct RewindView: View {
     let selected: Set<UUID>
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
     private var key: String { "mac" }
-    private var accent: Color { .accentColor }
+    private var accent: Color { .mizzle }
     #else
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var stage: Stage

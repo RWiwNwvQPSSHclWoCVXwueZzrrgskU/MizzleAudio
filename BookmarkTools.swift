@@ -19,7 +19,7 @@ struct BookmarkTools: View {
     @EnvironmentObject private var look: Look
     private var accent: Color { look.accent }
     #else
-    private var accent: Color { .accentColor }
+    private var accent: Color { .mizzle }
     #endif
     @MarkState private var request: Request?
     var body: some View {
@@ -81,7 +81,7 @@ private struct MarkPanel: View {
     @EnvironmentObject private var look: Look
     private var accent: Color { look.accent }
     #else
-    private var accent: Color { .accentColor }
+    private var accent: Color { .mizzle }
     #endif
     @MarkState private var name = ""
     @MarkState private var deleting: RecordingMark?

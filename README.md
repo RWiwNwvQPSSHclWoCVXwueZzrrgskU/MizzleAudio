@@ -1,4 +1,4 @@
-## Mizzle Audio 1.12.9
+## Mizzle Audio 1.12.10
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -150,6 +150,14 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.12.10
+
+- **Up Next** button in the Library: every song on its way, numbered in the order it will play. Drag to rearrange.
+- Going back from an album or an artist returns you to the same place in the covers.
+- **A to Z and a scroll bar** beside the album and artist covers, if you want them. Turn them on in Options, under Look.
+- Your chosen colour now reaches everything, such as the waveform and the outline around the album that's playing.
+- The mini player's list now shows the right songs after an album you've queued.
 
 ### What's new in 1.12.9
 

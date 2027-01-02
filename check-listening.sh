@@ -11,3 +11,5 @@ swiftc -swift-version 5 -O SongLength.swift ListeningExtras.swift Checks/Lengths
 "$work/lengths"
 swiftc -swift-version 5 -O ListeningExtras.swift Checks/Extras/main.swift -o "$work/extras"
 "$work/extras"
+swiftc -swift-version 5 -O PlayOrder.swift Checks/Order/main.swift -o "$work/order"
+"$work/order"

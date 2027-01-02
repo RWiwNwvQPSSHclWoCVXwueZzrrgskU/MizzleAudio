@@ -55,7 +55,7 @@ struct SmartPlaylistPage: View {
     private var extras: ListeningExtras { player.listeningExtras }
     private var visible: Bool { !player.libraryHidden && !player.privacyMasked }
     private var editable: Bool { player.canEditListeningExtras }
-    private var accent: Color { .accentColor }
+    private var accent: Color { .mizzle }
     #else
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player

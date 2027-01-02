@@ -3807,6 +3807,20 @@ extension MusicPlayer {
         invalidatePreload()
     }
 
+    /// What the playlist will play once the queue is empty. Nothing when shuffle picks, or when the music stops after the queue.
+    func afterQueue(most: Int, shuffled: Bool = false) -> [MusicTrack] {
+        guard !finiteQueue, shuffled || !shuffle else { return [] }
+        return PlayOrder.after(queue.last?.id ?? nowPlaying?.id, in: tracks, round: repeatAll, limit: most, id: { $0.id }, playable: { !$0.missing })
+    }
+
+    /// Plays these in this order. At least the first `queued` of them stay in the queue; the playlist's own order isn't touched.
+    func setUpNext(_ order: [MusicTrack], queued: Int) {
+        let count = finiteQueue || shuffle ? order.count
+            : PlayOrder.queued(order, now: nowPlaying?.id, in: tracks, round: repeatAll, atLeast: queued, id: { $0.id }, playable: { !$0.missing })
+        queue = Array(order.prefix(count))
+        invalidatePreload()
+    }
+
     func clearQueue() {
         queue = []
         invalidatePreload()
@@ -4863,7 +4877,7 @@ private func musicLongTime(_ t: Double) -> String {
     return parts.joined(separator: " ")
 }
 
-private func musicTime(_ t: Double) -> String {
+func musicTime(_ t: Double) -> String {
     let total = Int(max(0, t.isFinite ? min(t, 31_536_000) : 0))
     if total >= 3600 { return String(format: "%d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60) }
     return String(format: "%d:%02d", total / 60, total % 60)
@@ -5507,7 +5521,7 @@ enum MusicPalette: String, CaseIterable, Identifiable {
     /// `position` runs 0...1 across the display, `level` 0...1 with how loud that part is.
     func color(position: Double, level: Double) -> Color {
         switch self {
-        case .auto: return Color.accentColor
+        case .auto: return Color.mizzle
         case .rainbow: return Color(hue: position * 0.85, saturation: 0.75, brightness: 0.95)
         case .fire: return Color(hue: min(0.15, level * 0.15), saturation: 1, brightness: 1)
         case .ocean: return Color(hue: 0.48 + position * 0.17, saturation: 0.7, brightness: 0.95)
@@ -5563,7 +5577,7 @@ struct MusicSpectrumView: View {
 
     @ViewBuilder
     private var visual: some View {
-        let color = tint ?? Color.accentColor
+        let color = tint ?? Color.mizzle
         let bars = meter.bars
         let peaks = meter.peaks
         let wave = meter.wave
@@ -5846,7 +5860,7 @@ struct MusicSeekBar: View {
                             let rect = CGRect(x: CGFloat(i) * (barWidth + gap), y: (size.height - h) / 2, width: barWidth, height: h)
                             let played = CGFloat(i) / CGFloat(max(1, n - 1)) <= progress
                             context.fill(Path(roundedRect: rect, cornerRadius: min(2, barWidth / 2)),
-                                         with: .color(played ? Color.accentColor : Color.secondary.opacity(0.32)))
+                                         with: .color(played ? Color.mizzle : Color.secondary.opacity(0.32)))
                         }
                     }
                     .frame(height: 42)
@@ -5986,7 +6000,7 @@ struct MusicVisualsView: View {
 
     private var glowColor: Color {
         if tintFromArt, let tint = player.nowTint { return Color(nsColor: tint) }
-        return Color.accentColor
+        return Color.mizzle
     }
 
     var body: some View {
@@ -6047,7 +6061,7 @@ struct MusicFullVisualizerView: View {
 
     private var glowColor: Color {
         if tintFromArt, let tint = player.nowTint { return Color(nsColor: tint) }
-        return Color.accentColor
+        return Color.mizzle
     }
     @ViewState private var hintVisible = true
 
@@ -6167,7 +6181,7 @@ struct MusicOutputMenu: View {
             }
         } label: {
             Image(systemName: "airplayaudio").font(.system(size: size))
-                .foregroundStyle(player.wirelessOn ? Color.accentColor : Color.secondary)
+                .foregroundStyle(player.wirelessOn ? Color.mizzle : Color.secondary)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)             // the borderless style ignores the size and colour above
@@ -6205,7 +6219,7 @@ struct MusicNowPlayingView: View {
     @ViewState private var coverShape: CGFloat = 1
 
     private var accent: Color {
-        tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor : Color.accentColor
+        tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.mizzle : Color.mizzle
     }
 
     var body: some View {
@@ -6496,10 +6510,10 @@ struct MusicTrackRow: View {
     private var playButton: some View {
         Button { onPlay?() } label: {
             ZStack {
-                (isCurrent ? Color.accentColor : Color.secondary).opacity(isCurrent ? 0.25 : 0.15)
+                (isCurrent ? Color.mizzle : Color.secondary).opacity(isCurrent ? 0.25 : 0.15)
                 Image(systemName: isCurrent && isPlaying ? "pause.fill" : "play.fill")
                     .font(.caption)
-                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(isCurrent ? Color.mizzle : Color.secondary)
             }
             .frame(width: 24, height: 24)
             .clipShape(RoundedRectangle(cornerRadius: 4))
@@ -6532,7 +6546,7 @@ struct MusicTrackRow: View {
             .clipShape(RoundedRectangle(cornerRadius: 4)) }
             Text(track.title).lineLimit(1).truncationMode(.tail)
                 .strikethrough(track.missing)
-                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                .foregroundStyle(isCurrent ? Color.mizzle : Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(track.artist).lineLimit(1).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
             Text(track.album).lineLimit(1).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
@@ -7182,7 +7196,7 @@ struct MusicInlineTagPanel: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(field.rawValue)
                 .font(.caption)
-                .foregroundStyle(model.touched.contains(field) ? Color.accentColor : Color.secondary)
+                .foregroundStyle(model.touched.contains(field) ? Color.mizzle : Color.secondary)
             TextField(model.isDifferent(field) ? "Different in each" : "", text: model.binding(field),
                       axis: field == .lyrics || field == .comment ? .vertical : .horizontal)
                 .textFieldStyle(.roundedBorder)
@@ -7598,7 +7612,7 @@ struct MusicTagEditor: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(field.rawValue)
                 .font(.callout)
-                .foregroundStyle(model.touched.contains(field) ? Color.accentColor : Color.secondary)
+                .foregroundStyle(model.touched.contains(field) ? Color.mizzle : Color.secondary)
                 .frame(width: 88, alignment: .trailing)
             if field == .track && !model.single {
                 Toggle("Number the songs 1 to \(model.tracks.count), in the order they are listed", isOn: $model.numberSongs)
@@ -7765,7 +7779,7 @@ struct MusicTagEditor: View {
             }
             ForEach(model.added, id: \.name) { tag in
                 HStack {
-                    Text("New: \(tag.name) = \(tag.value)").font(.callout).foregroundStyle(Color.accentColor).lineLimit(1)
+                    Text("New: \(tag.name) = \(tag.value)").font(.callout).foregroundStyle(Color.mizzle).lineLimit(1)
                     Spacer()
                     Button("Don't add") { model.added.removeAll { $0.name == tag.name } }.controlSize(.small)
                 }
@@ -7909,6 +7923,8 @@ struct MusicTagEditor: View {
 final class MusicViewMemo {
     private var keys: [String: String] = [:]
     private var values: [String: Any] = [:]
+    /// What was worked out last, whatever has changed since.
+    func last<T>(_ name: String) -> T? { values[name] as? T }
     func get<T>(_ name: String, key: String, _ make: () -> T) -> T {
         if keys[name] == key, let value = values[name] as? T { return value }
         let value = make()
@@ -7939,7 +7955,7 @@ struct MusicLibraryTransport: View {
     @AppStorage("musicTintFromArt") private var tintFromArt = true
 
     private var accent: Color {
-        tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor : Color.accentColor
+        tintFromArt ? player.nowTint.map { Color(nsColor: $0) } ?? Color.mizzle : Color.mizzle
     }
 
     var body: some View {
@@ -8015,6 +8031,7 @@ struct MusicPlaylistView: View {
     @ViewState private var picks = AlbumPicks()
     @ViewState private var listeningTool: LibraryTool?
     @ViewState private var smartOpen = false
+    @ViewState private var upNextOpen = false
     @ViewState private var pickNote: String?
     @ViewState private var openAlbum: String?
     @AppStorage("musicCoverSize") private var coverSize = 150.0       // how big the covers are in the album wall
@@ -8123,8 +8140,22 @@ struct MusicPlaylistView: View {
         memo.get("shown", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(browse == .unfinished ? player.placesRevision : 0)") { computeShown }
     }
 
+    /// While one artist is open the wall waits behind it as it was, so going back finds the same place.
     private var artists: [ArtistGroup] {
-        memo.get("artistWall", key: "\(player.tracksRevision)|\(filter)|\(browse)") { ArtistGroup.all(in: shown) }
+        if fromArtists, case .artist = browse, let last: [ArtistGroup] = memo.last("artistWall") { return last }
+        return memo.get("artistWall", key: "\(player.tracksRevision)|\(filter)|\(browse)") { ArtistGroup.all(in: shown) }
+    }
+
+    private var artistLetters: [LetterStop] {
+        let all = artists
+        return memo.get("artistLetters", key: "\(player.tracksRevision)|\(filter)|\(all.count)|\(all.first?.id ?? "")|\(all.last?.id ?? "")") {
+            LetterStop.all(all.map { ($0.id.isEmpty ? "" : $0.name, $0.id) })
+        }
+    }
+
+    private var artistOpen: Bool {
+        if case .artist = browse { return fromArtists && viewMode == 1 }
+        return false
     }
 
     private func showArtist(_ name: String, fromPage: Bool) {
@@ -8226,10 +8257,8 @@ struct MusicPlaylistView: View {
                     VStack(spacing: 0) {
                         if browse == .unfinished {
                             UnfinishedList(player: player)
-                        } else if viewMode == 1 {
-                            albumArea
-                        } else if viewMode == 2 {
-                            ArtistWall(artists: artists, coverSize: $coverSize) { showArtist($0.name, fromPage: true) }
+                        } else if viewMode != 0 {
+                            coverArea
                         } else {
                             header
                             Divider()
@@ -8354,6 +8383,9 @@ struct MusicPlaylistView: View {
             }
             .fixedSize()
             genreMenu
+            Button { upNextOpen = true } label: { Label("Up Next", systemImage: "text.line.first.and.arrowtriangle.forward").lineLimit(1) }
+                .help("See what plays next, and change the order")
+                .sheet(isPresented: $upNextOpen) { UpNextView(player: player) { upNextOpen = false } }
             Picker("View", selection: $viewMode) {
                 Image(systemName: "list.bullet").tag(0)
                 Image(systemName: "square.grid.2x2.fill").tag(1)
@@ -8449,7 +8481,7 @@ struct MusicPlaylistView: View {
                     .controlSize(.small)
                     .help("Back to all the artists")
             }
-            Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
+            Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.mizzle)
             Text("Showing: \(browse.title) \u{00B7} \(shown.count) song\(shown.count == 1 ? "" : "s")")
                 .font(.footnote)
             Spacer()
@@ -8461,7 +8493,7 @@ struct MusicPlaylistView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Color.accentColor.opacity(0.08))
+        .background(Color.mizzle.opacity(0.08))
     }
 
     private var toolbar: some View {
@@ -8657,12 +8689,31 @@ struct MusicPlaylistView: View {
         return list
     }
 
+    /// The artists, or the albums. An artist opened from the artists page lies over it.
+    private var coverArea: some View {
+        ZStack {
+            if viewMode == 2 || artistOpen {
+                ArtistWall(artists: artists, letters: artistLetters, coverSize: $coverSize) { showArtist($0.name, fromPage: true) }
+                    .modifier(Behind(hidden: viewMode != 2))
+            }
+            if viewMode == 1 { albumArea }
+        }
+    }
+
+    /// None when the newest are first, because then the letters come in no order.
+    private var albumLetters: [LetterStop] {
+        memo.get("albumLetters", key: "\(player.tracksRevision)|\(filter)|\(browse)|\(albumSort)|\(player.lazyMode)") {
+            albumSort == 2 ? [] : LetterStop.all(albums.map { (albumSort == 1 ? $0.artist : $0.id, $0.id) })
+        }
+    }
+
     @ViewBuilder
     private var albumArea: some View {
-        if let id = openAlbum, let album = albums.first(where: { $0.id == id }) {
-            albumDetail(album)
-        } else {
-            albumGrid
+        let open = openAlbum.flatMap { id in albums.first { $0.id == id } }
+        // The wall stays where it is behind an open album, so going back finds the same place.
+        ZStack {
+            albumGrid.modifier(Behind(hidden: open != nil))
+            if let open { albumDetail(open) }
         }
     }
 
@@ -8687,7 +8738,7 @@ struct MusicPlaylistView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
             Divider()
-            ScrollView {
+            CoverWall(letters: albumLetters) {
                 if albums.isEmpty {
                     Text("No songs to show.").foregroundStyle(.secondary).padding(30)
                 } else {
@@ -8713,7 +8764,7 @@ struct MusicPlaylistView: View {
                 .disabled(albums.isEmpty)
                 .help("Tick several albums, to play them or add them to a playlist. Command-clicking an album does the same.")
         }
-        if let pickNote { Text(pickNote).font(.footnote).foregroundStyle(Color.accentColor).lineLimit(1) }
+        if let pickNote { Text(pickNote).font(.footnote).foregroundStyle(Color.mizzle).lineLimit(1) }
         if albumSort == 2 && fileDates.working { Text("Looking at the dates\u{2026}").font(.footnote).foregroundStyle(.secondary) }
     }
 
@@ -8796,7 +8847,7 @@ extension MusicPlaylistView {
         let ids = Set(album.tracks.map(\.id))
         return VStack(alignment: .leading, spacing: 4) {
             albumCover(album)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: playing ? 3 : 0))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.mizzle, lineWidth: playing ? 3 : 0))
                 .overlay(alignment: .topTrailing) { if picking { AlbumTick(on: picks.has(album.id)) } }
             Text(album.title).font(.callout.weight(.medium)).lineLimit(1)
             Text(album.artist.isEmpty ? " " : album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -9046,7 +9097,7 @@ struct MusicLyricsView: View {
     }
 
     private var tint: Color {
-        tintFromArt ? (player.nowTint.map { Color(nsColor: $0) } ?? Color.accentColor) : Color.accentColor
+        tintFromArt ? (player.nowTint.map { Color(nsColor: $0) } ?? Color.mizzle) : Color.mizzle
     }
 
     /// How far through the current line we are (0 to 1), for the karaoke fill.
@@ -9106,10 +9157,10 @@ struct VerticalGainSlider: View {
                 Rectangle().fill(Color.secondary.opacity(0.6))
                     .frame(width: 14, height: 1)
                     .position(x: w / 2, y: h / 2)
-                Capsule().fill(Color.accentColor.opacity(0.7))
+                Capsule().fill(Color.mizzle.opacity(0.7))
                     .frame(width: 4, height: abs(h / 2 - y))
                     .position(x: w / 2, y: (h / 2 + y) / 2)
-                Circle().fill(Color.accentColor)
+                Circle().fill(Color.mizzle)
                     .frame(width: knob, height: knob)
                     .position(x: w / 2, y: y)
             }
@@ -9446,7 +9497,7 @@ struct MusicEqualizerView: View {
                         if s == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
                     }
                 }
-                .stroke(Color.accentColor, lineWidth: 2)
+                .stroke(Color.mizzle, lineWidth: 2)
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { g in
@@ -9543,6 +9594,7 @@ struct MusicOptionsView: View {
     @AppStorage("musicPlayerButtonScale") private var playerButtonScale = 1.4
     @AppStorage("showMenuBarIcon") private var menuBarIcon = true
     @AppStorage("musicShowLyricsTab") private var showLyricsTab = false
+    @AppStorage("musicWallStrip") private var wallStrip = false
     @AppStorage(MusicHistory.enabledKey) private var historyOn = false
     @AppStorage(RewindRecorder.enabledKey) private var rewindOn = false
     @ViewState private var confirmClearHistory = false
@@ -9621,6 +9673,8 @@ struct MusicOptionsView: View {
                 Toggle("Also tint the window background", isOn: $player.tintBackground)
                     .disabled(player.customAccent == nil)
                     .help("Adds a gentle wash of the accent colour to the main window. Needs a custom accent colour above; otherwise the window follows macOS.")
+                Toggle("Letters and scroll bar beside the covers", isOn: $wallStrip)
+                    .help("Off by default. Shows A to Z and a scroll bar on the right of Albums and Artists in the Library.")
                 Toggle("Show the visualisation", isOn: $player.visualsOn)
                 Toggle("Show a Lyrics tab", isOn: $showLyricsTab)
                     .help("Shows lyrics from the song's tags, or from a .lrc file with the same name beside the song. Off by default.")
@@ -9703,15 +9757,10 @@ struct MiniPlayerView: View {
     private var upcoming: [UpcomingRow] {
         var rows: [UpcomingRow] = []
         func add(_ t: MusicTrack, _ kind: Int) { rows.append(UpcomingRow(id: rows.count, track: t, kind: kind)) }
-        let all = player.tracks.filter { !$0.missing }
         if let now = player.nowPlaying { add(now, 0) }
         for t in player.queue where !t.missing { add(t, 1) }
-        if let now = player.nowPlaying, let i = all.firstIndex(where: { $0.id == now.id }) {
-            for t in all[(i + 1)...] { add(t, 2) }
-            if player.repeatAll { for t in all[..<i] { add(t, 2) } }
-        } else {
-            for t in all { add(t, 2) }
-        }
+        // Once the queue is empty the playlist carries on from the last queued song, not from this one.
+        for t in player.afterQueue(most: .max, shuffled: true) { add(t, 2) }
         return rows
     }
 

@@ -148,6 +148,7 @@ struct PlayerLink: View {
 /// Every artist, with a cover.
 struct ArtistWall: View {
     let artists: [ArtistGroup]
+    let letters: [LetterStop]
     @Binding var coverSize: Double
     let open: (ArtistGroup) -> Void
 
@@ -163,7 +164,7 @@ struct ArtistWall: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
             Divider()
-            ScrollView {
+            CoverWall(letters: letters) {
                 if artists.isEmpty {
                     Text("No artists to show.").foregroundStyle(.secondary).padding(30)
                 } else {
@@ -251,7 +252,7 @@ struct PickBar: View {
     var body: some View {
         let songs = picks.all
         HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.mizzle)
             Text(picks.isEmpty ? "Click the albums you want" : Self.count(picks.order.count, songs.count)).font(.footnote).lineLimit(1)
             Button(everyShownIsTicked ? "Select none" : "Select all") { tickAll() }
             Spacer()
@@ -277,7 +278,7 @@ struct PickBar: View {
         .controlSize(.small)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(Color.accentColor.opacity(0.08))
+        .background(Color.mizzle.opacity(0.08))
         .alert("New playlist", isPresented: $naming) {
             TextField("Name", text: $name)
             Button("Create") {
@@ -316,9 +317,17 @@ struct AlbumTick: View {
     let on: Bool
     var body: some View {
         Image(systemName: on ? "checkmark.circle.fill" : "circle")
-            .font(.title2).foregroundStyle(on ? Color.accentColor : Color.white)
+            .font(.title2).foregroundStyle(on ? Color.mizzle : Color.white)
             .background(Color.black.opacity(0.45), in: Circle())
             .padding(6)
+    }
+}
+
+/// Out of sight and out of reach, but still there, with its place kept.
+struct Behind: ViewModifier {
+    let hidden: Bool
+    func body(content: Content) -> some View {
+        content.opacity(hidden ? 0 : 1).allowsHitTesting(!hidden).accessibilityHidden(hidden)
     }
 }
 
