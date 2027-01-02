@@ -1,4 +1,4 @@
-## Mizzle Audio 1.12.7
+## Mizzle Audio 1.12.9
 
 A music player for your own files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -150,6 +150,13 @@ Mizzle Audio before you move, replace or delete anything in it, because the app 
 
 On first launch, Mizzle Audio copies your playlists, library and player settings from Mizzle,
 so nothing has to be set up again. Your music files are not moved.
+
+### What's new in 1.12.9
+
+More about both is in [NEW-FEATURES.md](NEW-FEATURES.md).
+
+- **Bookmarks:** save a moment in any recording, give it a name, and jump back to it. The button is under the waveform on the Player.
+- **Smart Playlists**, in Library → Browse: lists that fill themselves from rules, such as sets over an hour you've never played.
 
 ### What's new in 1.12.7
 

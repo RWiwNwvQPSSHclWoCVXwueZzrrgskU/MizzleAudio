@@ -8,31 +8,61 @@ struct SongProbe: Sendable {
     let revision: String?
 }
 
-private actor ListeningScan {
+actor ListeningScan {
     static let shared = ListeningScan()
-    private struct Fact {
+    struct Fact: Codable, Sendable {
         var seconds: Double
         var codec: String
+        var year: Int?
+        var dated: Bool?            // its tags have been looked at for a year
     }
     private var facts = [String:Fact]()
+    #if os(iOS)
+    // Kept between visits, so only new songs are read next time.
+    private static let file = Store.folder.appendingPathComponent("Song facts.plist")
+    private var loaded = false, unsaved = 0
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        facts = (try? Data(contentsOf: Self.file)).flatMap { try? PropertyListDecoder().decode([String:Fact].self, from: $0) } ?? [:]
+    }
+    private func save() {
+        guard unsaved > 0 else { return }
+        unsaved = 0
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        if let bytes = try? encoder.encode(facts) { try? bytes.write(to: Self.file, options: .atomic) }
+    }
+    func clear() {
+        facts = [:]
+        unsaved = 0
+        try? FileManager.default.removeItem(at: Self.file)
+    }
+    #endif
 
-    private func inspect(_ probe: SongProbe, statistics: Bool) -> ListeningItem {
+    /// One song, and what to remember about it.
+    private static func inspect(_ probe: SongProbe, statistics: Bool, facts: [String:Fact]) -> (ListeningItem, String?) {
         var item = probe.row
-        guard let url = probe.url else { return item }
+        guard let url = probe.url else { return (item, nil) }
         var key = probe.revision
         if key == nil {
             guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  let size = info.fileSize else { item.seconds = 0; return item }
+                  let size = info.fileSize else { item.seconds = 0; return (item, nil) }
             item.bytes = Int64(size)
             item.date = info.contentModificationDate
             if let day = info.contentModificationDate { key = "\(size)|\(day.timeIntervalSince1970)|\(url.path)" }
         }
-        if let key, let saved = facts[key] {
+        if let key, let saved = facts[key], saved.seconds > 0 {
             item.seconds = saved.seconds
             item.format = saved.codec
-            return item
+            return (item, nil)
         }
-        guard !item.measured || (statistics && item.quality == "Unknown") else { return item }
+        guard !item.measured || (statistics && item.quality == "Unknown") else { return (item, nil) }
+        if let quick = SongLength.quick(url) {
+            item.seconds = quick.seconds
+            item.format = quick.format
+            return (item, item.measured ? key : nil)
+        }
         if let file = try? AVAudioFile(forReading: url) {
             let seconds = Double(file.length) / file.processingFormat.sampleRate
             if seconds.isFinite && seconds > 0 { item.seconds = seconds }
@@ -44,9 +74,9 @@ private actor ListeningScan {
             case kAudioFormatMPEGLayer3: item.format = "MP3"
             default: break
             }
-            if let key, item.measured { facts[key] = Fact(seconds: item.seconds, codec: item.format) }
+            return (item, item.measured ? key : nil)
         }
-        return item
+        return (item, nil)
     }
 
     func read(_ probes: [SongProbe], statistics: Bool, minutes: Int,
@@ -54,16 +84,101 @@ private actor ListeningScan {
         var rows = [ListeningItem](), fitting = 0.0
         let target = Double(minutes * 60)
         let order = statistics ? probes : probes.shuffled()
-        for (i, probe) in order.enumerated() {
-            if Task.isCancelled { break }
-            let item = autoreleasepool { inspect(probe, statistics: statistics) }
-            rows.append(item)
-            if item.measured && item.seconds <= target { fitting += item.seconds }
+        #if os(iOS)
+        load()
+        #endif
+        rows.reserveCapacity(order.count)
+        // A hundred at a time, shared between four readers.
+        var at = 0, known = facts, learned = [String:Fact]()
+        func keep() {
+            guard !learned.isEmpty else { return }
+            known = [:]
+            facts.merge(learned) { _, new in new }
+            #if os(iOS)
+            unsaved += learned.count
+            save()
+            #endif
+            learned = [:]
+            known = facts
+        }
+        while at < order.count, !Task.isCancelled {
+            await progress(at, order.count)
+            let batch = Array(order[at..<min(at + 100, order.count)]), before = known
+            at += batch.count
+            var done = [(ListeningItem, String?)?](repeating: nil, count: batch.count)
+            await withTaskGroup(of: [(Int, ListeningItem, String?)].self) { group in
+                for reader in 0..<4 {
+                    group.addTask {
+                        var mine = [(Int, ListeningItem, String?)]()
+                        for i in stride(from: reader, to: batch.count, by: 4) {
+                            if Task.isCancelled { break }
+                            let (item, key) = autoreleasepool { Self.inspect(batch[i], statistics: statistics, facts: before) }
+                            mine.append((i, item, key))
+                        }
+                        return mine
+                    }
+                }
+                for await part in group { for (i, item, key) in part { done[i] = (item, key) } }
+            }
+            for case let (item, key)? in done {
+                rows.append(item)
+                if item.measured && item.seconds <= target { fitting += item.seconds }
+                if let key { learned[key] = Fact(seconds: item.seconds, codec: item.format, year: known[key]?.year, dated: known[key]?.dated) }
+            }
+            if learned.count >= 10_000 { keep() }
             // A random pool keeps a short mix quick even on a cold, 50,000-track USB library.
             if !statistics && rows.count >= 600 && fitting >= target * 4 { break }
-            if i % 100 == 0 { await progress(i, probes.count) }
         }
+        keep()
         return rows
+    }
+
+    /// The year each song came out, for those whose tags say.
+    func years(_ probes: [SongProbe], progress: @MainActor @Sendable (Int,Int) -> Void) async -> [String:Int] {
+        #if os(iOS)
+        load()
+        #endif
+        var found = [String:Int](), learned = [String:Int?](), at = 0
+        while at < probes.count, !Task.isCancelled {
+            await progress(at, probes.count)
+            let batch = Array(probes[at..<min(at + 100, probes.count)])
+            at += batch.count
+            var new = [SongProbe]()
+            for probe in batch {
+                if let key = probe.revision, let saved = facts[key], saved.dated == true { found[probe.row.id] = saved.year }
+                else if probe.url != nil { new.append(probe) }
+            }
+            let ask = new
+            await withTaskGroup(of: [(Int, Int?)].self) { group in
+                for reader in 0..<4 {
+                    group.addTask {
+                        var mine = [(Int, Int?)]()
+                        for i in stride(from: reader, to: ask.count, by: 4) {
+                            if Task.isCancelled { break }
+                            mine.append((i, ask[i].url.flatMap { url in autoreleasepool { SongLength.year(url) } }))
+                        }
+                        return mine
+                    }
+                }
+                for await part in group {
+                    for (i, year) in part {
+                        found[ask[i].row.id] = year
+                        if let key = ask[i].revision { learned[key] = .some(year) }
+                    }
+                }
+            }
+        }
+        for (key, year) in learned {
+            var fact = facts[key] ?? Fact(seconds: 0, codec: "")
+            fact.year = year
+            fact.dated = true
+            facts[key] = fact
+        }
+        #if os(iOS)
+        unsaved += learned.count
+        save()
+        #endif
+        return found
     }
 }
 

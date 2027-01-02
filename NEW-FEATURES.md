@@ -1,10 +1,28 @@
-# What's new in Mizzle Audio 1.12.7, for Mac and iPhone
+# What's new in Mizzle Audio 1.12.7 to 1.12.9, for Mac and iPhone
+
+**1.12.9** adds Bookmarks and Smart Playlists. On iPhone, Music Library Statistics and time-based playback are also much faster with long sets and big libraries, and remember what they've read.
+
+**1.12.7** brought Statistics, Rewind, time-based playback and carrying on with a song on your other device.
 
 Your music files stay in their existing folders, and are never changed by any of this.
 
 ## Library tools
 
 On Mac open **Library → Browse**. On iPhone tap **…** beside the Albums, Artists, Newest and Tracks controls in Library. Clear the search first. Select albums before opening either tool to use just those albums. On Mac you can also select rows in list view.
+
+### Bookmarks
+
+In Now Playing, choose the bookmark icon to capture the current playback position. You can keep listening as you name it. Save with a blank name to use the timestamp. Once a recording has one, a list button beside the icon shows how many. Choose a timestamp to jump back, use the pencil to rename it, or use the bin to delete it. A paused recording stays paused. Jumping on the Mac clears an active A–B loop.
+
+Bookmarks work at any duration, independently of automatic resume and listening history. Each device keeps its own. Renaming or moving the whole music folder keeps them, as long as the artist folder, album folder and file name stay the same. Renaming the song’s own file, or its album folder, leaves them behind. Handoff transfers the playback position. Bookmarks and Smart Playlists stay on each device. When the iPhone is controlling Mac playback, use the bookmark controls on the Mac.
+
+### Smart Playlists
+
+On Mac open **Library → Browse → Smart Playlists**. On iPhone open **Playlists → Smart Playlists** or use **…** in Library. Create a new list or choose a preset, name it, and choose **All rules** or **Any rule**. Preview the matches or save your rules. Use the menu next to any saved list to edit or delete it.
+
+Opening a saved list or pressing Refresh evaluates the current library again, including new tracks, listening activity and bookmarks. Mac scans all playlists and counts each file once. Play or Shuffle replaces Up Next with those results. Picking a track starts there and continues through the rest of the matches. Playback keeps that order until you start another queue. iPhone remote playback supports up to 500 songs at once.
+
+Example rules include unplayed lossless tracks, albums below five total track plays, bookmarked sets over 60 minutes, and music with release years from 1990 through 1999. Mac has star ratings and date added. iPhone has favourites and file modification dates. Release years use embedded metadata. Files are only opened when a rule needs it, and only a few small pieces of each. Missing details are shown separately if they prevent a decision. Files on a remote Mac are never downloaded just for these checks.
 
 ### Music Library Statistics
 

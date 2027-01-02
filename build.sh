@@ -12,8 +12,9 @@ EXEC_NAME="MizzleAudio"
 BUNDLE_ID="com.example.MizzleAudio"
 SOURCES=(main.swift Music.swift Party.swift ExclusiveDevice.swift DirectPCM.swift
          RemoteCore.swift RemoteLine.swift MacRemote.swift RemoteOptions.swift
-         PlayLog.swift PickButtons.swift LibraryPages.swift ListeningCore.swift ListeningTools.swift Rewind.swift RewindView.swift)
-VERSION="1.12.7"
+         PlayLog.swift PickButtons.swift LibraryPages.swift ListeningCore.swift ListeningTools.swift Rewind.swift RewindView.swift
+         SongLength.swift ListeningExtras.swift BookmarkTools.swift SmartPlaylistPage.swift)
+VERSION="1.12.9"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -77,7 +78,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>36</string>
+    <string>38</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>

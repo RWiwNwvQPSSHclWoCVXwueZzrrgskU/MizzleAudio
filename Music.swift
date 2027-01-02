@@ -303,6 +303,7 @@ enum MusicLibraryFile {
 }
 
 struct MusicLibraryData: Codable {
+    var listeningExtras: ListeningExtras? = nil
     var playlists: [PlaylistData] = []
     var activeID: UUID?
     var currentPath: String?
@@ -1225,6 +1226,47 @@ final class MusicPlayer: ObservableObject {
     private var xfTimer: Timer?
 
     private var stats: [String: TrackStats] = [:]
+    @Published private(set) var listeningExtras = ListeningExtras()
+    var canEditListeningExtras: Bool {
+        !libraryHidden && !privacyMasked && !libraryLocked &&
+        !MusicLibraryFile.writesPaused && !MusicLibraryFile.unreadable && (!inVault || libraryKey != nil)
+    }
+    func storeExtras(_ updated: ListeningExtras) -> Bool {
+        guard canEditListeningExtras else { return false }
+        listeningExtras = updated
+        scheduleSave()
+        return true
+    }
+    func smartLibrary() -> [SmartTrack] {
+        guard !libraryHidden, !privacyMasked else { return [] }
+        let marked = MarkedSongs(listeningExtras)
+        return everySong().map { t in
+            let path = t.url.path
+            let meta = stats[path]
+            let album = lazyMode && t.album.isEmpty && !hasTags(t) ? t.url.deletingLastPathComponent().lastPathComponent : t.album
+            return SmartTrack(id: path, title: t.title, artist: t.artist, album: album, albumID: album,
+                genre: t.genre, plays: meta?.plays ?? t.plays, last: meta?.lastPlayed, added: meta?.added,
+                rating: meta?.rating ?? t.rating, bookmarked: marked.has(path),
+                seconds: t.duration, codec: t.format)
+        }
+    }
+    func playSmart(_ paths: [String]) -> Bool {
+        guard !libraryHidden, !privacyMasked else { return false }
+        let all = Dictionary(everySong().map { ($0.url.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let chosen = paths.compactMap { all[$0] }
+        guard let first = chosen.first, chosen.count == paths.count else { return false }
+        let previous = queue, wasFinite = finiteQueue
+        queue = chosen
+        invalidatePreload()
+        guard play(first.id, startAt: 0, finite: true) else {
+            queue = previous
+            finiteQueue = wasFinite
+            return false
+        }
+        consume(first)
+        return true
+    }
+
     private var positions: [String: Double] = [:]
     private var eqMemory: [String: [Double]] = [:]
     private var metaCache: [String: MusicTags] = [:]
@@ -4473,6 +4515,7 @@ extension MusicPlayer {
         lib.currentPosition = clock.position
         lib.stats = stats
         lib.positions = positions
+        lib.listeningExtras = listeningExtras
         lib.watched = watched
         lib.scanRoots = scanRoots.isEmpty ? nil : scanRoots
         lib.eqMemory = eqMemory
@@ -4600,6 +4643,7 @@ extension MusicPlayer {
     fileprivate func applyLibrary(_ lib: MusicLibraryData) {
         stats = lib.stats
         positions = lib.positions
+        listeningExtras = lib.listeningExtras ?? ListeningExtras()
         eqMemory = lib.eqMemory
         customPresets = lib.customPresets
         edits = lib.edits ?? [:]
@@ -5767,6 +5811,22 @@ struct MusicSeekBar: View {
     @ViewState private var scrubbing = false
     @ViewState private var scrubValue = 0.0
 
+    private func bookmarkTools(_ track: MusicTrack) -> some View {
+        let path = track.url.path
+        return BookmarkTools(title: track.title, marks: player.listeningExtras.marks(for: path),
+            duration: player.duration, position: { clock.position }, save: { mark, remove in
+                guard player.nowPlaying?.url.path == path else { return false }
+                var updated = player.listeningExtras
+                if remove { updated.remove(mark, for: path) } else { updated.save(mark, for: path) }
+                return player.storeExtras(updated)
+            }, jump: { mark in
+                guard player.nowPlaying?.url.path == path, !player.libraryHidden, !player.privacyMasked,
+                      mark.fits(player.duration) else { return false }
+                player.clearLoop()
+                player.seek(to: mark.seconds)
+                return true
+            }).id(path)
+    }
     private var position: Double { scrubbing ? scrubValue : clock.position }
     private var progress: CGFloat { CGFloat(min(1, max(0, position / max(player.duration, 1)))) }
 
@@ -5811,6 +5871,10 @@ struct MusicSeekBar: View {
             HStack {
                 Text(musicTime(position)).foregroundStyle(.secondary)
                 Spacer()
+                if let t = player.nowPlaying, !t.temporary, !player.libraryHidden, !player.privacyMasked {
+                    bookmarkTools(t)
+                    Spacer()
+                }
                 Text("−\(musicTime(max(0, player.duration - position)))").foregroundStyle(.secondary)
             }
             .font(.caption.monospacedDigit())
@@ -7950,6 +8014,7 @@ struct MusicPlaylistView: View {
     @ViewState private var picking = false
     @ViewState private var picks = AlbumPicks()
     @ViewState private var listeningTool: LibraryTool?
+    @ViewState private var smartOpen = false
     @ViewState private var pickNote: String?
     @ViewState private var openAlbum: String?
     @AppStorage("musicCoverSize") private var coverSize = 150.0       // how big the covers are in the album wall
@@ -8200,6 +8265,7 @@ struct MusicPlaylistView: View {
             .sheet(item: $editing) { request in
                 MusicTagEditor(player: player, tracks: request.tracks, wholeAlbum: request.wholeAlbum) { editing = nil }
             }
+            .sheet(isPresented: $smartOpen) { SmartPlaylistPage(player: player) }
             .sheet(item: $listeningTool) { tool in
                 ListeningTools(tool: tool, player: player, selected: picking ? Set(picks.all) : (viewMode == 0 ? selection : []))
             }
@@ -8264,6 +8330,7 @@ struct MusicPlaylistView: View {
             Menu {
                 Button("Music Library Statistics…") { listeningTool = .statistics }
                 Button("Time-based playback…") { listeningTool = .timed }
+                Button("Smart Playlists…") { smartOpen = true }
                 Divider()
                 Button("All songs") { browse = .all }
                 Button("Continue listening") { browse = .unfinished; openAlbum = nil; selection = [] }
